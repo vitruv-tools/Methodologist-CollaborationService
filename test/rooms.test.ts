@@ -5,6 +5,7 @@ import { BackendError } from '../src/backend.js';
 import { SERVER_ORIGIN, setWritebackError } from '../src/projectSync.js';
 import {
   createRooms,
+  DEFAULT_DORMANT_ROOMS,
   isRetryable,
   OutdatedDocumentError,
   ProjectRemovedError,
@@ -20,11 +21,14 @@ const TIMINGS = { debounceMs: 20, maxWaitMs: 200, minRetryDelayMs: 10, maxRetryD
 let backend: FakeProjects;
 let rooms: Rooms;
 let logged: ReturnType<typeof vi.spyOn>;
+/** The time the kept documents of dropped rooms are measured with. */
+let now: number;
 
 beforeEach(() => {
   backend = new FakeProjects();
   backend.add('1', { metaModels: [{ id: 101, sourceId: 1, name: 'Car' }, { id: 102, sourceId: 2, name: 'Brake' }] });
-  rooms = createRooms({ backend, writeback: TIMINGS });
+  now = 0;
+  rooms = createRooms({ backend, writeback: TIMINGS, dormantRooms: { now: () => now } });
   logged = vi.spyOn(console, 'error').mockImplementation(() => {});
 });
 
@@ -38,8 +42,13 @@ function edit(doc: Doc, change: (doc: Doc) => void): void {
   doc.transact(() => change(doc), 'client');
 }
 
-function rename(doc: Doc, name: string): void {
-  edit(doc, () => (doc.getMap('models').get('1') as YMap<unknown>).set('name', name));
+function rename(doc: Doc, name: string, key = '1'): void {
+  edit(doc, () => (doc.getMap('models').get(key) as YMap<unknown>).set('name', name));
+}
+
+/** Lets the kept documents of the rooms dropped so far expire. */
+function expireDroppedRooms(): void {
+  now += DEFAULT_DORMANT_ROOMS.ttlMs;
 }
 
 function addRelation(doc: Doc, reactionFileId: number): YMap<unknown> {
@@ -596,11 +605,12 @@ describe('epochs', () => {
     expect(epochOf(other.doc)).not.toBe(epochOf(doc));
   });
 
-  it('gives a room a new epoch when it is created again', async () => {
+  it('gives a room a new epoch when it is created again after its kept document expired', async () => {
     const first = await rooms.join('vsum:1', '1');
     const epoch = epochOf(first.doc);
     first.release();
     await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+    expireDroppedRooms();
 
     const second = await rooms.join('vsum:1', '1');
 
@@ -630,6 +640,7 @@ describe('epochs', () => {
     const epoch = String(epochOf(alice.doc));
     alice.release();
     await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+    expireDroppedRooms();
 
     await expect(rooms.join('vsum:1', '1', epoch)).rejects.toBeInstanceOf(OutdatedDocumentError);
 
@@ -642,6 +653,7 @@ describe('epochs', () => {
     const epoch = String(epochOf(alice.doc));
     alice.release();
     await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+    expireDroppedRooms();
     const bob = await rooms.join('vsum:1', '1');
 
     await expect(rooms.join('vsum:1', '1', epoch)).rejects.toBeInstanceOf(OutdatedDocumentError);
@@ -685,6 +697,381 @@ describe('epochs', () => {
     edit(alice.doc, () => alice.doc.getMap('status').set('epoch', 'forged'));
 
     await expect(rooms.join('vsum:1', '1', 'forged')).rejects.toBeInstanceOf(OutdatedDocumentError);
+  });
+});
+
+describe('dropped rooms', () => {
+  const epochOf = (doc: Doc) => String(doc.getMap('status').get('epoch'));
+  const nameIn = (doc: Doc, key: string) => (doc.getMap('models').get(key) as YMap<unknown>).get('name');
+
+  /** Joins, keeps a copy of the document as a client would, leaves and waits for the drop. */
+  async function leaveWithCopy(roomName = 'vsum:1', projectId = '1'): Promise<{ copy: Doc; epoch: string }> {
+    const joined = await rooms.join(roomName, projectId);
+    const copy = new Y.Doc();
+    Y.applyUpdate(copy, Y.encodeStateAsUpdate(joined.doc));
+    joined.release();
+    await vi.waitFor(() => expect(docs.has(roomName)).toBe(false));
+    return { copy, epoch: epochOf(copy) };
+  }
+
+  /** Sends what a client's document has and the room's doesn't, as y-websocket's sync does. */
+  function sync(from: Doc, to: Doc): void {
+    Y.applyUpdate(to, Y.encodeStateAsUpdate(from, Y.encodeStateVector(to)), 'client');
+  }
+
+  it('opens a room again from the document it had when it was dropped, with the same epoch', async () => {
+    const alice = await rooms.join('vsum:1', '1');
+    rename(alice.doc, 'Vehicle');
+    await vi.waitFor(() => expect(storedName()).toBe('Vehicle'));
+    const epoch = epochOf(alice.doc);
+    alice.release();
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+
+    const bob = await rooms.join('vsum:1', '1');
+
+    expect(epochOf(bob.doc)).toBe(epoch);
+    expect(nameIn(bob.doc, '1')).toBe('Vehicle');
+    expect(backend.loads).toEqual(['1', '1', '1']); // loaded for Bob too, see the next test
+  });
+
+  it('merges the changes a client made offline while its room was dropped, and writes them back', async () => {
+    const { copy, epoch } = await leaveWithCopy();
+    rename(copy, 'Renamed offline');
+
+    const again = await rooms.join('vsum:1', '1', epoch);
+    sync(copy, again.doc);
+
+    await vi.waitFor(() => expect(storedName()).toBe('Renamed offline'));
+    expect(backend.projects.get('1')?.metaModels.map((model) => model.sourceId)).toEqual([1, 2]);
+    expect(nameIn(again.doc, '2')).toBe('Brake');
+  });
+
+  it('applies the changes the backend got meanwhile before anyone joins, without writing them back', async () => {
+    const { copy, epoch } = await leaveWithCopy();
+    backend.projects.get('1')!.metaModels[1].name = 'Brakes'; // e.g. a version restore
+    rename(copy, 'Renamed offline');
+    const requests = backend.requests.length;
+
+    const again = await rooms.join('vsum:1', '1', epoch);
+
+    expect(nameIn(again.doc, '2')).toBe('Brakes');
+    expect(nameIn(again.doc, '1')).toBe('Car');
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(backend.requests).toHaveLength(requests);
+    sync(copy, again.doc);
+    await vi.waitFor(() => expect(storedName()).toBe('Renamed offline'));
+    expect(backend.projects.get('1')?.metaModels[1].name).toBe('Brakes');
+  });
+
+  it('keeps the document of a dropped room until it expires', async () => {
+    const { epoch } = await leaveWithCopy();
+    now += DEFAULT_DORMANT_ROOMS.ttlMs - 1;
+    const again = await rooms.join('vsum:1', '1', epoch);
+    again.release();
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+
+    now += DEFAULT_DORMANT_ROOMS.ttlMs - 1; // measured from the last drop
+    (await rooms.join('vsum:1', '1', epoch)).release();
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+    now += DEFAULT_DORMANT_ROOMS.ttlMs;
+
+    await expect(rooms.join('vsum:1', '1', epoch)).rejects.toBeInstanceOf(OutdatedDocumentError);
+    expect(epochOf((await rooms.join('vsum:1', '1')).doc)).not.toBe(epoch);
+  });
+
+  it('keeps the documents of at most maxRooms dropped rooms, forgetting the oldest first', async () => {
+    await rooms.closeAll(1000);
+    rooms = createRooms({ backend, writeback: TIMINGS, dormantRooms: { maxRooms: 2, now: () => now } });
+    backend.add('2');
+    backend.add('3');
+    const first = await leaveWithCopy('vsum:1', '1');
+    const second = await leaveWithCopy('vsum:2', '2');
+    const third = await leaveWithCopy('vsum:3', '3');
+
+    await expect(rooms.join('vsum:1', '1', first.epoch)).rejects.toBeInstanceOf(OutdatedDocumentError);
+    await expect(rooms.join('vsum:2', '2', second.epoch)).resolves.toBeDefined();
+    await expect(rooms.join('vsum:3', '3', third.epoch)).resolves.toBeDefined();
+  });
+
+  it('keeps no documents with a ttlMs of 0', async () => {
+    await rooms.closeAll(1000);
+    rooms = createRooms({ backend, writeback: TIMINGS, dormantRooms: { ttlMs: 0, now: () => now } });
+    const { epoch } = await leaveWithCopy();
+
+    await expect(rooms.join('vsum:1', '1', epoch)).rejects.toBeInstanceOf(OutdatedDocumentError);
+  });
+
+  it('forgets the document if opening the room again finds the project gone, so a restored one starts anew', async () => {
+    const { epoch } = await leaveWithCopy();
+    backend.missing.add('1');
+    await expect(rooms.join('vsum:1', '1')).rejects.toBeInstanceOf(BackendError);
+
+    backend.missing.delete('1'); // restored
+
+    await expect(rooms.join('vsum:1', '1', epoch)).rejects.toBeInstanceOf(OutdatedDocumentError);
+    expect(epochOf((await rooms.join('vsum:1', '1')).doc)).not.toBe(epoch);
+  });
+
+  it('keeps the document if opening the room again fails for another reason', async () => {
+    const { copy, epoch } = await leaveWithCopy();
+    backend.nextLoads.push(new BackendError(503, 'status 503'));
+    await expect(rooms.join('vsum:1', '1', epoch)).rejects.toBeInstanceOf(BackendError);
+
+    const again = await rooms.join('vsum:1', '1', epoch);
+
+    rename(copy, 'Renamed offline');
+    sync(copy, again.doc);
+    await vi.waitFor(() => expect(storedName()).toBe('Renamed offline'));
+  });
+
+  it('keeps the document of a project moved to the trash while its room was dropped, for a restore', async () => {
+    const { copy, epoch } = await leaveWithCopy();
+    backend.missing.add('1'); // moved to the trash; the close notification finds no room
+    await expect(rooms.remove('vsum:1')).resolves.toBe(false);
+    backend.missing.delete('1'); // restored
+
+    const again = await rooms.join('vsum:1', '1', epoch);
+
+    expect(epochOf(again.doc)).toBe(epoch);
+    rename(copy, 'Renamed offline');
+    sync(copy, again.doc);
+    await vi.waitFor(() => expect(storedName()).toBe('Renamed offline'));
+  });
+
+  it('keeps a newer document when a late 404 fails an earlier opening of the room', async () => {
+    const { copy, epoch } = await leaveWithCopy();
+    let answer404 = () => {};
+    const answer = new Promise<void>((_, reject) => {
+      answer404 = () => reject(new BackendError(404, 'The backend answered GET with status 404'));
+    });
+    backend.nextLoads.push({ gate: answer }); // the backend's 404 for this load arrives late
+    const late = rooms.join('vsum:1', '1', epoch);
+    backend.missing.add('1');
+    await rooms.remove('vsum:1');
+    backend.missing.delete('1'); // restored
+    (await rooms.join('vsum:1', '1', epoch)).release();
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+
+    answer404();
+    await expect(late).rejects.toBeInstanceOf(BackendError);
+
+    const again = await rooms.join('vsum:1', '1', epoch);
+    rename(copy, 'Renamed offline');
+    sync(copy, again.doc);
+    await vi.waitFor(() => expect(storedName()).toBe('Renamed offline'));
+  });
+
+  it('forgets the kept document once the room is opened again from it, so an unconfirmed drop keeps none', async () => {
+    const { epoch } = await leaveWithCopy();
+    const again = await rooms.join('vsum:1', '1', epoch);
+    // The writeback succeeds, but loading the project after it fails.
+    backend.nextLoads.push(new BackendError(503, 'status 503'));
+    rename(again.doc, 'Vehicle');
+    await vi.waitFor(() => expect(storedName()).toBe('Vehicle'));
+    again.release();
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+
+    await expect(rooms.join('vsum:1', '1', epoch)).rejects.toBeInstanceOf(OutdatedDocumentError);
+  });
+
+  it('forgets the kept document once the room is opened again from it, so a removed room starts anew', async () => {
+    const { epoch } = await leaveWithCopy();
+    const again = await rooms.join('vsum:1', '1', epoch);
+    backend.missing.add('1');
+    expect(await rooms.remove('vsum:1')).toBe(true);
+    again.release();
+    backend.missing.delete('1'); // restored
+
+    await expect(rooms.join('vsum:1', '1', epoch)).rejects.toBeInstanceOf(OutdatedDocumentError);
+  });
+
+  it('never lets an old epoch into a new room when the kept document expires during the join', async () => {
+    await rooms.closeAll(1000);
+    let ticking = false;
+    rooms = createRooms({ backend, writeback: TIMINGS, dormantRooms: { now: () => (ticking ? now++ : now) } });
+    const { epoch } = await leaveWithCopy();
+    now += DEFAULT_DORMANT_ROOMS.ttlMs - 1;
+    ticking = true;
+
+    const again = await rooms.join('vsum:1', '1', epoch);
+
+    expect(epochOf(again.doc)).toBe(epoch);
+  });
+
+  it('keeps the documents of dropped rooms for a day, of at most 500 projects and for a week by default', async () => {
+    expect(DEFAULT_DORMANT_ROOMS).toMatchObject({
+      ttlMs: 24 * 60 * 60 * 1000,
+      maxRooms: 500,
+      maxAgeMs: 7 * 24 * 60 * 60 * 1000,
+    });
+    const { epoch } = await leaveWithCopy();
+    now += 24 * 60 * 60 * 1000 - 1; // offline for almost a day
+
+    await expect(rooms.join('vsum:1', '1', epoch)).resolves.toBeDefined();
+  });
+
+  it('does not let a kept document grow when users only open the project', async () => {
+    const first = await leaveWithCopy();
+    const size = Y.encodeStateAsUpdate(first.copy).length;
+    for (let i = 0; i < 5; i++) {
+      now += 60 * 60 * 1000;
+      const { copy, epoch } = await leaveWithCopy();
+      expect(epoch).toBe(first.epoch);
+      expect(Y.encodeStateAsUpdate(copy).length).toBe(size);
+    }
+  });
+
+  it('loads the project into a new document once the kept one is older than maxAgeMs', async () => {
+    const hour = 60 * 60 * 1000;
+    await rooms.closeAll(1000);
+    rooms = createRooms({ backend, writeback: TIMINGS, dormantRooms: { maxAgeMs: 3 * hour, now: () => now } });
+    const { epoch } = await leaveWithCopy();
+    now += 2 * hour;
+    (await rooms.join('vsum:1', '1', epoch)).release(); // still kept when dropped again
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+    now += hour;
+    (await rooms.join('vsum:1', '1', epoch)).release(); // now 3 hours old: not kept again
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+
+    await expect(rooms.join('vsum:1', '1', epoch)).rejects.toBeInstanceOf(OutdatedDocumentError);
+    expect(epochOf((await rooms.join('vsum:1', '1')).doc)).not.toBe(epoch);
+  });
+
+  describe('keep what a live room keeps if the backend did not change the project meanwhile', () => {
+    /** Changes Alice's document, waits for the writeback, drops the room, edits a copy offline and comes back. */
+    async function offline(setup: (doc: Doc) => void, change: (copy: Doc) => void): Promise<Doc> {
+      const alice = await rooms.join('vsum:1', '1');
+      setup(alice.doc);
+      await new Promise((resolve) => setTimeout(resolve, 150));
+      const copy = new Y.Doc();
+      Y.applyUpdate(copy, Y.encodeStateAsUpdate(alice.doc));
+      alice.release();
+      await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+      change(copy);
+      const again = await rooms.join('vsum:1', '1', epochOf(copy));
+      sync(copy, again.doc);
+      sync(again.doc, copy);
+      return again.doc;
+    }
+    const draft = (fields: Record<string, unknown>) =>
+      new Y.Map<unknown>(
+        Object.entries({ backendId: null, softDeleted: false, softDeletedVia: null, ...fields }),
+      );
+    const fieldOf = (doc: Doc, map: string, key: string) => doc.getMap(map).get(key) as YMap<unknown>;
+
+    it('restores a deleted metamodel restored offline', async () => {
+      await offline(
+        (doc) => edit(doc, () => fieldOf(doc, 'models', '2').set('softDeleted', true)),
+        (copy) => edit(copy, () => fieldOf(copy, 'models', '2').set('softDeleted', false)),
+      );
+
+      await vi.waitFor(() => expect(backend.projects.get('1')?.metaModels.map((m) => m.sourceId)).toEqual([1, 2]));
+    });
+
+    it('writes back a draft relation that got its reaction file offline', async () => {
+      await offline(
+        (doc) => edit(doc, () =>
+          doc.getMap('relations').set('draft', draft({ sourceId: 1, targetId: 2, reactionFileId: null, fineGranular: [] })),
+        ),
+        (copy) => edit(copy, () => fieldOf(copy, 'relations', 'draft').set('reactionFileId', 55)),
+      );
+
+      await vi.waitFor(() =>
+        expect(backend.projects.get('1')?.relations.map((r) => r.reactionFileStorageId)).toEqual([55]),
+      );
+    });
+
+    it('writes back a draft view that got its file offline', async () => {
+      await offline(
+        (doc) => edit(doc, () =>
+          doc.getMap('views').set(
+            'draft',
+            draft({ name: 'V', description: new Y.Text(), fileStorageId: null, metaModelIds: [1] }),
+          ),
+        ),
+        (copy) => edit(copy, () => fieldOf(copy, 'views', 'draft').set('fileStorageId', 70)),
+      );
+
+      await vi.waitFor(() => expect(backend.projects.get('1')?.views.map((v) => v.name)).toEqual(['V']));
+    });
+
+    it('keeps a mapping added offline to a relation whose mappings the backend has', async () => {
+      for (let i = 0; i < 6; i++) {
+        await rooms.closeAll(1000);
+        backend = new FakeProjects();
+        backend.add('1', { metaModels: [{ id: 101, sourceId: 1, name: 'Car' }, { id: 102, sourceId: 2, name: 'Brake' }] });
+        rooms = createRooms({ backend, writeback: TIMINGS, dormantRooms: { now: () => now } });
+        await offline(
+          (doc) => edit(doc, () =>
+            doc.getMap('relations').set(
+              'relation',
+              draft({
+                sourceId: 1,
+                targetId: 2,
+                reactionFileId: null,
+                fineGranular: [{ sourceId: 'a', targetId: 'b', reactionFileStorageId: 60 }],
+              }),
+            ),
+          ),
+          (copy) => edit(copy, () => {
+            const relation = fieldOf(copy, 'relations', 'relation');
+            relation.set('fineGranular', [
+              ...(relation.get('fineGranular') as unknown[]),
+              { sourceId: 'c', targetId: 'd', reactionFileStorageId: 61 },
+            ]);
+          }),
+        );
+
+        await vi.waitFor(() =>
+          expect(
+            (backend.projects.get('1')?.relations[0]?.fineGranularMetaModelRelationSet ?? []).map(
+              (m) => m.reactionFileStorageId,
+            ),
+          ).toContain(61),
+        );
+      }
+    }, 20_000);
+
+    it('keeps a deleted metamodel deleted when only fields the document lacks changed', async () => {
+      const get = backend.getProject.bind(backend);
+      const doc = await offline(
+        (alice) => edit(alice, () => fieldOf(alice, 'models', '2').set('softDeleted', true)),
+        () => {
+          backend.getProject = async (id) => ({ ...(await get(id)), updatedAt: 'later' });
+        },
+      );
+
+      expect(fieldOf(doc, 'models', '2').get('softDeleted')).toBe(true);
+    });
+
+    it("applies the backend's state if a reload was cut short when the room was dropped", async () => {
+      const alice = await rooms.join('vsum:1', '1');
+      const epoch = epochOf(alice.doc);
+      void rooms.reload('vsum:1'); // nothing changed, but the reload drops what wasn't written back
+      rename(alice.doc, 'Unsaved');
+      alice.release();
+      await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+      const requests = backend.requests.length;
+
+      const again = await rooms.join('vsum:1', '1', epoch);
+
+      expect(nameIn(again.doc, '1')).toBe('Car');
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      expect(backend.requests).toHaveLength(requests);
+    });
+  });
+
+  it("keeps no document if the backend's state after the last writeback isn't in it", async () => {
+    const alice = await rooms.join('vsum:1', '1');
+    const epoch = epochOf(alice.doc);
+    // The writeback succeeds, but loading the project after it fails.
+    backend.nextLoads.push(new BackendError(503, 'status 503'));
+    rename(alice.doc, 'Vehicle');
+    await vi.waitFor(() => expect(storedName()).toBe('Vehicle'));
+    alice.release();
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+
+    await expect(rooms.join('vsum:1', '1', epoch)).rejects.toBeInstanceOf(OutdatedDocumentError);
   });
 });
 

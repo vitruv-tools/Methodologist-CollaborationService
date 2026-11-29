@@ -11,6 +11,7 @@ import {
   MAX_MESSAGE_BYTES,
   type CollaborationServer,
 } from '../src/server.js';
+import { DEFAULT_DORMANT_ROOMS } from '../src/rooms.js';
 import { details, startFakeBackend, type FakeAnswer, type FakeBackend } from './fakeBackend.js';
 import { REALM, startFakeKeycloak, type FakeKeycloak } from './fakeKeycloak.js';
 import { FakeProjects, gate } from './fakeProjects.js';
@@ -116,6 +117,8 @@ let server: CollaborationServer;
 let httpUrl: string;
 let wsUrl: string;
 const providers: WebsocketProvider[] = [];
+/** The time the kept documents of dropped rooms are measured with; see `expireDroppedRooms`. */
+let now = 0;
 
 beforeAll(async () => {
   backend = await startFakeBackend(answerOrHold);
@@ -129,6 +132,7 @@ beforeAll(async () => {
     backendTokens,
     writeback: TIMINGS,
     revokedCloseTimeoutMs: REVOKED_CLOSE_TIMEOUT_MS,
+    dormantRooms: { now: () => now },
   });
   const port = await server.listen(0);
   httpUrl = `http://localhost:${port}`;
@@ -832,7 +836,71 @@ describe('outdated documents', () => {
     provider.disconnect();
   }
 
-  it("are closed with 4409 after their room was created again, and don't bring deleted models back", async () => {
+  /** Lets the kept documents of the rooms dropped so far expire, as after a day or a restart. */
+  function expireDroppedRooms(): void {
+    now += DEFAULT_DORMANT_ROOMS.ttlMs;
+  }
+
+  it("keep the edits made offline after their room was dropped, and don't bring deleted models back", async () => {
+    projects.add('79', {
+      metaModels: [
+        { id: 101, sourceId: 1, name: 'A' },
+        { id: 102, sourceId: 2, name: 'B' },
+      ],
+    });
+    // Alice's laptop goes to sleep with models A and B on the canvas, and she renames B offline.
+    const alice = await connect('vsum:79', 'owner');
+    const aliceEpoch = epochOf(alice.doc);
+    sleep(alice);
+    await vi.waitFor(() => expect(docs.has('vsum:79')).toBe(false));
+    model(alice.doc, '2')?.set('name', 'Renamed offline');
+    // Bob deletes A, the deletion is written back, and Bob leaves.
+    const bob = await connect('vsum:79', 'member');
+    expect(epochOf(bob.doc)).toBe(aliceEpoch);
+    model(bob.doc, '1')?.set('softDeleted', true);
+    await vi.waitFor(() => expect(projects.projects.get('79')?.metaModels.map((m) => m.sourceId)).toEqual([2]));
+    bob.destroy();
+    await vi.waitFor(() => expect(docs.has('vsum:79')).toBe(false));
+
+    // Alice's laptop wakes up and her tab reconnects with its document.
+    alice.params.epoch = aliceEpoch;
+    const closes: number[] = [];
+    alice.on('connection-close', (event: { code?: number } | null) => closes.push(event?.code ?? 0));
+    alice.connect();
+
+    await vi.waitFor(() => expect(projects.projects.get('79')?.metaModels[0].name).toBe('Renamed offline'));
+    expect(projects.projects.get('79')?.metaModels.map((m) => m.sourceId)).toEqual([2]);
+    expect(model(alice.doc, '1')?.get('softDeleted')).toBe(true); // deleted in her document too
+    expect(alice.wsconnected).toBe(true);
+    expect(closes).toEqual([]);
+  });
+
+  it('accept a member who became a viewer while offline read-only, dropping the edits made offline', async () => {
+    projects.add('78', { metaModels: [{ id: 101, sourceId: 1, name: 'A' }] });
+    const alice = await connect('vsum:78', 'member');
+    const aliceEpoch = epochOf(alice.doc);
+    sleep(alice);
+    await vi.waitFor(() => expect(docs.has('vsum:78')).toBe(false));
+    model(alice.doc, '1')?.set('name', 'Renamed offline');
+    projects.membersOf('78').set(USERS.member, 'VIEWER');
+
+    alice.params.epoch = aliceEpoch;
+    const closes: number[] = [];
+    alice.on('connection-close', (event: { code?: number } | null) => closes.push(event?.code ?? 0));
+    alice.connect();
+    await vi.waitFor(() => expect(alice.synced).toBe(true));
+    alice.awareness.setLocalStateField('user', { name: 'Alice' });
+    const owner = await connect('vsum:78', 'owner');
+    await userAppears(owner, 'Alice');
+    await new Promise((resolve) => setTimeout(resolve, 300));
+
+    expect(closes).toEqual([]);
+    expect(model(alice.doc, '1')?.get('name')).toBe('Renamed offline');
+    expect(model(owner.doc, '1')?.get('name')).toBe('A');
+    expect(projects.projects.get('78')?.metaModels[0].name).toBe('A');
+  });
+
+  it("are closed with 4409 once their room's kept document expired, and don't bring deleted models back", async () => {
     projects.add('80', {
       metaModels: [
         { id: 101, sourceId: 1, name: 'A' },
@@ -844,6 +912,7 @@ describe('outdated documents', () => {
     const aliceEpoch = epochOf(alice.doc);
     sleep(alice);
     await vi.waitFor(() => expect(docs.has('vsum:80')).toBe(false));
+    expireDroppedRooms();
     // Bob deletes A, the deletion is written back, and Bob leaves.
     const bob = await connect('vsum:80', 'member');
     model(bob.doc, '1')?.set('softDeleted', true);
@@ -871,6 +940,7 @@ describe('outdated documents', () => {
     const aliceEpoch = epochOf(alice.doc);
     sleep(alice);
     await vi.waitFor(() => expect(docs.has('vsum:81')).toBe(false));
+    expireDroppedRooms();
     const carol = await connect('vsum:81', 'member');
     model(alice.doc, '1')?.set('name', 'Outdated name');
 

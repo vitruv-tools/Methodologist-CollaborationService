@@ -62,7 +62,8 @@ export const EPOCH = 'epoch' satisfies keyof StatusFields;
 export const EPOCH_PARAM = 'epoch';
 /**
  * WebSocket close code with which the server closes the connection of a client whose document
- * belongs to an earlier room of the project (see {@link StatusFields.epoch}).
+ * belongs to an earlier room of the project that is no longer kept (see {@link StatusFields.epoch}).
+ * Changes made in that document and not sent yet are lost.
  */
 export const OUTDATED_DOCUMENT_CLOSE_CODE = 4409;
 /**
@@ -181,11 +182,14 @@ export interface StatusFields {
   /** Why the last writeback failed; `null` after a successful one. */
   writebackError: string | null;
   /**
-   * Random ID of the room, new each time the server creates the room (after everyone left, or after
-   * a restart). Clients send it as the `epoch` parameter when they reconnect with a document that
-   * isn't empty. If it isn't the current room's, the server closes the connection with code
-   * `4409` without taking anything from the document; the client then starts again with a new,
-   * empty document. Otherwise the outdated document would bring back what was deleted since.
+   * Random ID of the room's document. A room opened again from the kept document of its dropped
+   * room keeps it; the server creates a new one only when it loads the project into a new document
+   * (no document kept anymore, e.g. after a restart). Clients send it as the `epoch` parameter when
+   * they reconnect with a document that isn't empty, so the changes they made offline are merged.
+   * If it is neither the current room's nor that of a kept document, the server closes the
+   * connection with code `4409` without taking anything from the document; the client then starts
+   * again with a new, empty document. Otherwise the outdated document would bring back what was
+   * deleted since, because it can't be merged into a new document.
    */
   epoch: string;
 }
