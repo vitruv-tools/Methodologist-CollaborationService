@@ -27,6 +27,7 @@ import {
   OutdatedDocumentError,
   ProjectRemovedError,
   RoomsClosedError,
+  type DormantRoomOptions,
   type JoinedRoom,
 } from './rooms.js';
 import type { WritebackTimings } from './writeback.js';
@@ -59,6 +60,8 @@ export interface CollaborationServerOptions extends BackendOptions {
   writeback?: Partial<WritebackTimings>;
   /** Defaults to {@link DEFAULT_SHUTDOWN_TIMEOUT_MS}. */
   shutdownTimeoutMs?: number;
+  /** How the documents of dropped rooms are kept; defaults to `DEFAULT_DORMANT_ROOMS`. */
+  dormantRooms?: Partial<DormantRoomOptions>;
   /** Defaults to {@link DEFAULT_REVOKED_CLOSE_TIMEOUT_MS}. */
   revokedCloseTimeoutMs?: number;
 }
@@ -112,11 +115,14 @@ interface PendingJoin {
  *   viewers can read but not change the document. An answer without the user's ID is rejected
  *   with `503`: without it, the connection could not be closed when the user loses access.
  * - The first connection to a room loads the project into the document; the connection is accepted
- *   once that is done. The users' changes are written back to the backend (see `rooms.ts`).
- * - A client with a document sends its epoch (`?token=...&epoch=...`). If that isn't the current
- *   room's epoch, or the project has no room, its document is outdated: the connection is accepted
- *   and closed with code `4409` without joining or loading the room, so nothing of the document
- *   reaches it. Browsers can read close codes, but not the status of a rejected handshake.
+ *   once that is done. The users' changes are written back to the backend (see `rooms.ts`). The
+ *   document of a room dropped after its last user left is kept for a while (`dormantRooms`), and
+ *   the next connection opens the room from it with the same epoch.
+ * - A client with a document sends its epoch (`?token=...&epoch=...`). If that is neither the
+ *   current room's epoch nor that of the project's kept document, its document is outdated: the
+ *   connection is accepted and closed with code `4409` without joining or loading the room, so
+ *   nothing of the document reaches it. Browsers can read close codes, but not the status of a
+ *   rejected handshake.
  * - `POST /internal/projects/{id}/reload`, called by the backend with its service account's token,
  *   reloads the project's room after the backend changed the project outside the document. It
  *   answers `202` once the reload started, also if the project has no room.
@@ -148,7 +154,11 @@ export function createCollaborationServer(options: CollaborationServerOptions): 
   // Documents are loaded and written back by the rooms; y-websocket must neither store them (as it
   // would with YPERSISTENCE set) nor drop them when the last user leaves.
   setPersistence(null);
-  const rooms = createRooms({ backend: options.backend, writeback: options.writeback });
+  const rooms = createRooms({
+    backend: options.backend,
+    writeback: options.writeback,
+    dormantRooms: options.dormantRooms,
+  });
   // A project's document is small; ws would accept messages of up to 100 MiB.
   const webSockets = new WebSocketServer({ noServer: true, maxPayload: MAX_MESSAGE_BYTES });
   const revokedCloseTimeoutMs = options.revokedCloseTimeoutMs ?? DEFAULT_REVOKED_CLOSE_TIMEOUT_MS;
