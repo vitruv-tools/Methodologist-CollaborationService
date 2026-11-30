@@ -226,19 +226,23 @@ function userAppears(provider: WebsocketProvider, name: string): Promise<void> {
   });
 }
 
-/** Tries to connect and resolves with the HTTP status the server rejects the connection with. */
-function rejectionStatus(pathAndQuery: string): Promise<number | undefined> {
+/**
+ * Tries to connect and resolves with the code the server closes the connection with. Fails if the
+ * handshake is rejected (browsers couldn't read its status) or the connection receives anything.
+ */
+function refusalCode(pathAndQuery: string, url = wsUrl): Promise<number> {
   return new Promise((resolve, reject) => {
-    const socket = new WebSocket(`${wsUrl}${pathAndQuery}`);
+    const socket = new WebSocket(`${url}${pathAndQuery}`);
     socket.on('unexpected-response', (_request, response) => {
       response.resume();
-      resolve(response.statusCode);
+      reject(new Error(`The handshake was rejected with ${response.statusCode}`));
     });
-    socket.on('open', () => {
-      socket.close();
-      reject(new Error('The connection was accepted'));
+    socket.on('message', () => {
+      socket.terminate();
+      reject(new Error('The refused connection received a message'));
     });
     socket.on('error', reject);
+    socket.on('close', (code) => resolve(code));
   });
 }
 
@@ -339,52 +343,71 @@ describe('access', () => {
     ]);
   });
 
-  it('rejects a connection without a token with 401', async () => {
-    await expect(rejectionStatus('/vsum:11')).resolves.toBe(401);
-    await expect(rejectionStatus('/vsum:11?token=')).resolves.toBe(401);
+  it('refuses a connection without a token with 4401', async () => {
+    await expect(refusalCode('/vsum:11')).resolves.toBe(4401);
+    await expect(refusalCode('/vsum:11?token=')).resolves.toBe(4401);
   });
 
-  it('rejects an invalid token with 401', async () => {
-    await expect(rejectionStatus('/vsum:11?token=invalid')).resolves.toBe(401);
+  it('refuses an invalid token with 4401', async () => {
+    await expect(refusalCode('/vsum:11?token=invalid')).resolves.toBe(4401);
   });
 
-  it('rejects a user without access to the project with 403', async () => {
-    await expect(rejectionStatus('/vsum:11?token=stranger')).resolves.toBe(403);
+  it('refuses a user without access to the project with 4403', async () => {
+    await expect(refusalCode('/vsum:11?token=stranger')).resolves.toBe(4403);
   });
 
-  it('rejects a project that does not exist with 403', async () => {
-    await expect(rejectionStatus('/vsum:404?token=owner')).resolves.toBe(403);
+  it('refuses a project that the backend does not have with 4410, like a removed one', async () => {
+    await expect(refusalCode('/vsum:404?token=owner')).resolves.toBe(4410);
+  });
+
+  it('refuses without joining the room or loading the project', async () => {
+    projects.add('13');
+
+    await expect(refusalCode('/vsum:13?token=stranger')).resolves.toBe(4403);
+
+    expect(docs.has('vsum:13')).toBe(false);
+    expect(projects.loads).not.toContain('13');
+  });
+
+  it('gives the reason of a refusal', async () => {
+    const reason = await new Promise<string>((resolve, reject) => {
+      const socket = new WebSocket(`${wsUrl}/vsum:11?token=invalid`);
+      socket.on('error', reject);
+      socket.on('close', (_code, why) => resolve(why.toString()));
+    });
+
+    expect(reason).toBe('Unauthorized');
   });
 
   it.each(['/', '/vsum', '/vsum:', '/vsum:abc', '/vsum:1a', '/vsum:-1', '/vsum:012', '/vsum:1000000000000000000', '/vsum:1/x', '/room:1', '/%'])(
-    'rejects the invalid room name %s with 400 without asking the backend',
+    'refuses the invalid room name %s with 4400 without asking the backend',
     async (path) => {
       backend.requests.length = 0;
 
-      await expect(rejectionStatus(`${path}?token=owner`)).resolves.toBe(400);
+      await expect(refusalCode(`${path}?token=owner`)).resolves.toBe(4400);
       expect(backend.requests).toEqual([]);
     },
   );
 
   it.each(['broken', 'no-json', 'no-role', 'unknown-role'])(
-    'rejects with 503 if the backend fails (%s)',
+    'refuses with 4503 if the backend fails (%s)',
     async (token) => {
-      await expect(rejectionStatus(`/vsum:11?token=${token}`)).resolves.toBe(503);
+      await expect(refusalCode(`/vsum:11?token=${token}`)).resolves.toBe(4503);
     },
   );
 
   it.each(['no-user-id', 'text-user-id', 'fractional-user-id', 'negative-user-id', 'unsafe-user-id'])(
-    "rejects with 503 if the backend answers without a valid user ID (%s)",
+    "refuses with 4503 if the backend answers without a valid user ID (%s)",
     async (token) => {
-      await expect(rejectionStatus(`/vsum:11?token=${token}`)).resolves.toBe(503);
+      await expect(refusalCode(`/vsum:11?token=${token}`)).resolves.toBe(4503);
     },
   );
 
-  it('rejects with 503 if the backend does not answer in time', async () => {
-    await expect(rejectionStatus('/vsum:11?token=slow')).resolves.toBe(503);
+  it('refuses with 4503 if the backend does not answer in time', async () => {
+    await expect(refusalCode('/vsum:11?token=slow')).resolves.toBe(4503);
   });
 
-  it('rejects with 503 if the backend is not reachable', async () => {
+  it('refuses with 4503 if the backend is not reachable', async () => {
     const stopped = await startFakeBackend(answer);
     await stopped.close();
     const lonelyServer = createCollaborationServer({
@@ -394,13 +417,7 @@ describe('access', () => {
     });
     const port = await lonelyServer.listen(0);
     try {
-      const status = await new Promise((resolve, reject) => {
-        const socket = new WebSocket(`ws://localhost:${port}/vsum:1?token=owner`);
-        socket.on('unexpected-response', (_request, response) => resolve(response.statusCode));
-        socket.on('error', reject);
-      });
-
-      expect(status).toBe(503);
+      await expect(refusalCode('/vsum:1?token=owner', `ws://localhost:${port}`)).resolves.toBe(4503);
     } finally {
       await lonelyServer.close();
     }
@@ -649,17 +666,17 @@ describe('projects', () => {
   it('are not opened, and never written back, if loading fails', async () => {
     projects.nextLoads.push(new BackendError(500, 'status 500'));
 
-    await expect(rejectionStatus('/vsum:37?token=owner')).resolves.toBe(503);
+    await expect(refusalCode('/vsum:37?token=owner')).resolves.toBe(4503);
 
     expect(docs.has('vsum:37')).toBe(false);
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(projects.requests.filter((request) => request.projectId === '37')).toEqual([]);
   });
 
-  it('that the backend does not have are rejected with 403', async () => {
+  it('that the backend does not have are refused with 4410', async () => {
     projects.missing.add('38');
 
-    await expect(rejectionStatus('/vsum:38?token=owner')).resolves.toBe(403);
+    await expect(refusalCode('/vsum:38?token=owner')).resolves.toBe(4410);
   });
 
   it('are closed again when the only client went away while they were loading', async () => {
@@ -973,8 +990,8 @@ describe('outdated documents', () => {
     projects.add('83');
     await connect('vsum:83', 'owner');
 
-    await expect(rejectionStatus('/vsum:83?token=stranger&epoch=outdated')).resolves.toBe(403);
-    await expect(rejectionStatus('/vsum:84?token=invalid&epoch=outdated')).resolves.toBe(401);
+    await expect(refusalCode('/vsum:83?token=stranger&epoch=outdated')).resolves.toBe(4403);
+    await expect(refusalCode('/vsum:84?token=invalid&epoch=outdated')).resolves.toBe(4401);
   });
 
   it('are recognized by any epoch that is not the room\'s, also for a project without room', async () => {
@@ -1225,18 +1242,18 @@ describe('close notifications', () => {
     expect(docs.has('vsum:66')).toBe(true);
   });
 
-  it('reject a connection whose project was still loading with 403', async () => {
+  it('refuse a connection whose project was still loading with 4410', async () => {
     projects.add('62');
     const loading = gate();
     // The connection's load waits; the check whether the project is gone answers 404.
     projects.nextLoads.push(loading.interruption, new BackendError(404, 'status 404'));
-    const rejected = rejectionStatus('/vsum:62?token=owner');
+    const refused = refusalCode('/vsum:62?token=owner');
     await vi.waitFor(() => expect(projects.loads).toContain('62'));
 
     await notify('/internal/projects/62/close', await backendToken());
     loading.open();
 
-    expect(await rejected).toBe(403);
+    expect(await refused).toBe(4410);
     expect(docs.has('vsum:62')).toBe(false);
   });
 
@@ -1363,7 +1380,7 @@ describe('check-access notifications (project)', () => {
     expect(elsewhere.wsconnected).toBe(true);
     expect(otherCloses).toEqual([]);
     expect(console.log).toHaveBeenCalledWith('Closed 2 connection(s) of user 2 to vsum:100: access revoked');
-    await expect(rejectionStatus('/vsum:100?token=member')).resolves.toBe(403);
+    await expect(refusalCode('/vsum:100?token=member')).resolves.toBe(4403);
   });
 
   it('close the connection of a removed viewer with 4403, so it receives nothing anymore', async () => {
@@ -1752,12 +1769,12 @@ describe('check-access notifications (project)', () => {
     expect(owner.wsconnected).toBe(true);
   });
 
-  it('do not affect connections that start afterwards, which are rejected with 403', async () => {
+  it('do not affect connections that start afterwards, which are refused with 4403', async () => {
     projects.membersOf('122').delete(USERS.member);
 
     expect((await checkAccess('122')).status).toBe(202);
 
-    await expect(rejectionStatus('/vsum:122?token=member')).resolves.toBe(403);
+    await expect(refusalCode('/vsum:122?token=member')).resolves.toBe(4403);
   });
 });
 
