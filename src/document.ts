@@ -68,17 +68,46 @@ export const EPOCH_PARAM = 'epoch';
 export const OUTDATED_DOCUMENT_CLOSE_CODE = 4409;
 /**
  * WebSocket close code with which the server closes the connections of a project that was moved to
- * the trash or deleted. Changes that weren't written back are lost. Reconnecting is rejected with
- * `403` until the project is restored from the trash, so clients shouldn't reconnect on their own.
+ * the trash or deleted. Changes that weren't written back are lost. A connection to a project the
+ * backend doesn't have is refused with it too (close reason `Project removed`), until the project
+ * is restored from the trash, so clients shouldn't reconnect on their own.
  */
 export const PROJECT_REMOVED_CLOSE_CODE = 4410;
 /**
  * WebSocket close code with which the server closes the connections of a user who is no longer a
- * member of the project (removed, or account deleted). Changes not sent yet are lost. Reconnecting
- * is rejected with `403`, so clients must not reconnect on their own. Close reason:
- * `Access revoked`.
+ * member of the project (removed, or account deleted; close reason `Access revoked`). Changes not
+ * sent yet are lost. A connection of a user without access is refused with it too (close reason
+ * `No access`), so clients must not reconnect on their own.
  */
 export const ACCESS_REVOKED_CLOSE_CODE = 4403;
+/**
+ * WebSocket close code with which the server refuses a connection whose URL is invalid, e.g. its
+ * room name. Connecting again can't help. Close reason: `Bad request`.
+ *
+ * The server refuses a connection by accepting it and closing it right away, without joining the
+ * room: browsers can read close codes, but not the status of a rejected handshake.
+ */
+export const BAD_REQUEST_CLOSE_CODE = 4400;
+/**
+ * WebSocket close code with which the server refuses a connection without an access token, or with
+ * one the backend doesn't accept (e.g. an expired one). Clients renew the token and connect again;
+ * if it is still refused, the user has to sign in again. Close reason: `Unauthorized`.
+ */
+export const UNAUTHORIZED_CLOSE_CODE = 4401;
+/**
+ * WebSocket close code with which the server refuses a connection after an unexpected error.
+ * Close reason: `Server error`.
+ *
+ * Like the other codes from `4500` to `4599`, it lets y-websocket 3 clients reconnect, with a
+ * growing delay.
+ */
+export const SERVER_ERROR_CLOSE_CODE = 4500;
+/**
+ * WebSocket close code with which the server refuses a connection because the backend failed or
+ * didn't answer in time, or the project could not be loaded. Connecting again later may work.
+ * Close reason: `Unavailable`.
+ */
+export const UNAVAILABLE_CLOSE_CODE = 4503;
 /**
  * WebSocket close code with which the server closes the connections of a user who may now only
  * view the project. Clients ask the backend for the role again and connect with a new, empty

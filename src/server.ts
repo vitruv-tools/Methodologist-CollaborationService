@@ -17,10 +17,14 @@ import { describeError } from './errors.js';
 import { guardMessages, type MessageGuard } from './readOnly.js';
 import {
   ACCESS_REVOKED_CLOSE_CODE,
+  BAD_REQUEST_CLOSE_CODE,
   EPOCH_PARAM,
   OUTDATED_DOCUMENT_CLOSE_CODE,
   PROJECT_REMOVED_CLOSE_CODE,
   ROLE_CHANGED_CLOSE_CODE,
+  SERVER_ERROR_CLOSE_CODE,
+  UNAUTHORIZED_CLOSE_CODE,
+  UNAVAILABLE_CLOSE_CODE,
 } from './document.js';
 import {
   createRooms,
@@ -47,6 +51,16 @@ export const MAX_MESSAGE_BYTES = 16 * 1024 * 1024;
  * seconds, and the client's presence would stay in the room meanwhile.
  */
 export const DEFAULT_REVOKED_CLOSE_TIMEOUT_MS = 5000;
+
+/** The close code and reason a refused connection is closed with, by the status of its refusal. */
+const REFUSALS: Record<AccessError['status'] | 500, { code: number; reason: string }> = {
+  400: { code: BAD_REQUEST_CLOSE_CODE, reason: 'Bad request' },
+  401: { code: UNAUTHORIZED_CLOSE_CODE, reason: 'Unauthorized' },
+  403: { code: ACCESS_REVOKED_CLOSE_CODE, reason: 'No access' },
+  404: { code: PROJECT_REMOVED_CLOSE_CODE, reason: 'Project removed' },
+  500: { code: SERVER_ERROR_CLOSE_CODE, reason: 'Server error' },
+  503: { code: UNAVAILABLE_CLOSE_CODE, reason: 'Unavailable' },
+};
 
 export interface CollaborationServerOptions extends BackendOptions {
   /**
@@ -111,9 +125,16 @@ interface PendingJoin {
  *   a query parameter, e.g. `ws://host:1234/vsum:12?token=...` joins `vsum:12`. Everyone in a room
  *   shares one Yjs document.
  * - Before a connection is accepted, the backend is asked for the user's role in the project and
- *   the user's ID (`GET /api/v1/vsums/{id}/details`). Users without access are rejected, and
- *   viewers can read but not change the document. An answer without the user's ID is rejected
- *   with `503`: without it, the connection could not be closed when the user loses access.
+ *   the user's ID (`GET /api/v1/vsums/{id}/details`). Users without access are refused, and
+ *   viewers can read but not change the document. An answer without the user's ID is refused as
+ *   unavailable: without it, the connection could not be closed when the user loses access.
+ * - A refused connection is accepted and closed right away, without joining the room, with a close
+ *   code that tells the client why (see `REFUSALS`): `4400` for an invalid URL, `4401` without an
+ *   access token or with one the backend doesn't accept, `4403` for a user without access, `4410`
+ *   for a project the backend doesn't have, `4503` if the backend failed or the project could not
+ *   be loaded, and `4500` after an unexpected error. Browsers can read close codes, but not the
+ *   status of a rejected handshake, so a client would otherwise reconnect forever. Only while the
+ *   server shuts down is the handshake rejected with `503`; connecting again is right then.
  * - The first connection to a room loads the project into the document; the connection is accepted
  *   once that is done. The users' changes are written back to the backend (see `rooms.ts`). The
  *   document of a room dropped after its last user left is kept for a while (`dormantRooms`), and
@@ -406,10 +427,27 @@ export function createCollaborationServer(options: CollaborationServerOptions): 
       () => waiting.delete(socket),
       (error: unknown) => {
         waiting.delete(socket);
-        reject(socket, error);
+        refuse(request, socket, head, error);
       },
     );
   });
+
+  /**
+   * Refuses a connection: accepts it and closes it right away, without joining the room, with the
+   * close code of the error's status (see `REFUSALS`; `500` if it isn't an AccessError).
+   */
+  function refuse(request: IncomingMessage, socket: Duplex, head: Buffer, error: unknown): void {
+    const status = error instanceof AccessError ? error.status : 500;
+    if (status >= 500) {
+      // Only the message is logged, never the request URL: it contains the access token.
+      console.error('Refused a connection:', error instanceof Error ? error.message : error);
+    }
+    if (socket.destroyed) {
+      return;
+    }
+    const { code, reason } = REFUSALS[status];
+    closeWithoutJoining(request, socket, head, undefined, code, reason);
+  }
 
   async function connect(request: IncomingMessage, socket: Duplex, head: Buffer): Promise<void> {
     const { roomName, projectId, token, epoch } = parseRequest(request);
@@ -438,7 +476,7 @@ export function createCollaborationServer(options: CollaborationServerOptions): 
    * is accepted and closed right away, without joining, if its document is outdated (`4409`), its
    * user has no access anymore (`4403`) or its project was removed meanwhile (`4410`).
    *
-   * @throws AccessError if the connection must be rejected
+   * @throws AccessError if the connection must be refused
    */
   async function admit(
     request: IncomingMessage,
@@ -512,13 +550,14 @@ export function createCollaborationServer(options: CollaborationServerOptions): 
   /**
    * Accepts a connection and closes it right away with `code`, without joining the room: nothing of
    * the room's document reaches the client, and nothing of the client's document reaches the room.
-   * Browsers can read close codes, but not the status of a rejected handshake.
+   * Browsers can read close codes, but not the status of a rejected handshake. `roomName` is only
+   * logged; it is `undefined` for a connection refused before its room name was known to be valid.
    */
   function closeWithoutJoining(
     request: IncomingMessage,
     socket: Duplex,
     head: Buffer,
-    roomName: string,
+    roomName: string | undefined,
     code: number,
     reason: string,
   ): void {
@@ -527,7 +566,8 @@ export function createCollaborationServer(options: CollaborationServerOptions): 
       // Messages are never read. Without an error listener, an invalid frame sent before the close
       // would crash the server.
       webSocket.on('error', (error) => {
-        console.error(`A connection to ${roomName} failed:`, error.message);
+        const to = roomName === undefined ? '' : ` to ${roomName}`;
+        console.error(`A connection${to} failed:`, error.message);
       });
       webSocket.close(code, reason);
     });
@@ -551,7 +591,7 @@ export function createCollaborationServer(options: CollaborationServerOptions): 
         error instanceof ProjectRemovedError ||
         (error instanceof BackendError && error.status === 404)
       ) {
-        throw new AccessError(403, 'The project does not exist');
+        throw new AccessError(404, 'The project does not exist');
       }
       throw new AccessError(503, `The project could not be loaded: ${describeError(error)}`);
     }
@@ -622,7 +662,11 @@ function parseRequest(request: IncomingMessage): ConnectionRequest {
   return { roomName, projectId: parseRoomName(roomName), token, epoch };
 }
 
-/** Answers the upgrade request with an HTTP error instead of opening a WebSocket connection. */
+/**
+ * Answers the upgrade request with an HTTP error instead of opening a WebSocket connection. Used
+ * only while the server shuts down: browsers can't read the status, so their clients reconnect,
+ * which is right then. Other refusals close the connection with a code (see `refuse`).
+ */
 function reject(socket: Duplex, error: unknown): void {
   const status = error instanceof AccessError ? error.status : 500;
   if (status >= 500) {
