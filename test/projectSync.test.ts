@@ -233,7 +233,8 @@ describe('writing back changes', () => {
     // Relation 8 (2 → 3) isn't soft-deleted itself, but its target is.
     expect(changes.metaModelRelationRequests.map((relation) => relation.targetId)).toEqual([2]);
     await backend.syncChanges('12', changes);
-    expect(backend.changes).toEqual(['delete model 3', 'delete relation 8']);
+    // The backend keeps the metamodel as removed; the relation, not soft-deleted via it, is deleted.
+    expect(backend.changes).toEqual(['remove model 3', 'delete relation 8']);
   });
 
   it('leaves out soft-deleted relations and views', () => {
@@ -497,27 +498,34 @@ describe("the IDs of the project's copies of the metamodels", () => {
     expect(ids('4').ecoreFileId).toBe(copy(4)?.ecoreFileId);
   });
 
-  it('are removed once the deletion of a metamodel is written back, since the backend deletes the copy', async () => {
+  it('are kept once the deletion of a metamodel is written back, since the backend keeps the copy', async () => {
     models().get('3')?.set('softDeleted', true);
 
     await writeBack();
 
-    expect(ids('3')).toEqual({ projectMetaModelId: null, ecoreFileId: null, genModelFileId: null });
+    expect(ids('3')).toEqual({ projectMetaModelId: 103, ecoreFileId: 203, genModelFileId: null });
   });
 
-  it('are those of the new copy after a deleted metamodel was restored and written back', async () => {
+  it('are those of the same copy after a deleted metamodel was restored and written back', async () => {
     models().get('3')?.set('softDeleted', true);
     await writeBack();
 
     models().get('3')?.set('softDeleted', false);
     await writeBack();
 
-    expect(ids('3').projectMetaModelId).not.toBe(103);
-    expect(ids('3')).toEqual({
-      projectMetaModelId: copy(3)?.id,
-      ecoreFileId: copy(3)?.ecoreFileId,
-      genModelFileId: copy(3)?.genModelFileId,
-    });
+    expect(ids('3')).toEqual({ projectMetaModelId: 103, ecoreFileId: 203, genModelFileId: null });
+    expect(copy(3)?.id).toBe(103);
+    expect(backend.changes).toContain('restore model 3');
+  });
+
+  it('are removed once a metamodel deleted for good is written back, with the metamodel', async () => {
+    models().get('3')?.set('softDeleted', true);
+    models().get('3')?.set('permanentlyDeleted', true);
+
+    await writeBack();
+
+    expect(models().has('3')).toBe(false);
+    expect(copy(3)).toBeUndefined();
   });
 
   it('are filled in with the server origin, and only when they change', async () => {
@@ -537,6 +545,136 @@ describe("the IDs of the project's copies of the metamodels", () => {
     models().get('1')?.set('ecoreFileId', 999);
 
     expect(JSON.stringify(toSyncChanges(doc, project).changes)).not.toContain('999');
+  });
+});
+
+describe('metamodels deleted with their relations', () => {
+  /** Deletes metamodel 3 and relation 8 (2 → 3) with it, as a client does. */
+  function deleteWheel(): void {
+    doc.transact(() => {
+      models().get('3')?.set('softDeleted', true);
+      relations().get('8')?.set('softDeleted', true);
+      relations().get('8')?.set('softDeletedVia', '3');
+    });
+  }
+
+  it('are kept as removed in the backend, relations included', async () => {
+    deleteWheel();
+
+    const { changes } = toSyncChanges(doc, project);
+    expect(changes.metaModelIds).toEqual([1, 2]);
+    expect(changes.removedMetaModelRelationRequests).toEqual([{ sourceId: 2, targetId: 3 }]);
+    expect(changes.permanentlyDeletedMetaModelIds).toBeUndefined();
+    await writeBack();
+
+    expect(backend.changes).toEqual(['remove model 3', 'remove relation 8']);
+    expect(project.removedMetaModels?.map((model) => model.sourceId)).toEqual([3]);
+    expect(project.removedMetaModelsRelation?.map((relation) => relation.id)).toEqual([8]);
+  });
+
+  it('do not ask to keep a relation deleted on its own', () => {
+    relations().get('8')?.set('softDeleted', true);
+
+    const { changes } = toSyncChanges(doc, project);
+
+    expect(changes.removedMetaModelRelationRequests).toBeUndefined();
+  });
+
+  it('are loaded again as soft-deleted, the relations via their removed metamodel', async () => {
+    deleteWheel();
+    await writeBack();
+
+    const loaded = new Y.Doc();
+    fillDocument(loaded, project);
+
+    const wheel = loaded.getMap('models').get('3') as YMap<unknown>;
+    expect(wheel.toJSON()).toEqual({
+      name: 'Wheel',
+      projectMetaModelId: 103,
+      ecoreFileId: 203,
+      genModelFileId: null,
+      softDeleted: true,
+      softDeletedVia: null,
+    });
+    const relation = loaded.getMap('relations').get('8') as YMap<unknown>;
+    expect(relation.get('softDeleted')).toBe(true);
+    expect(relation.get('softDeletedVia')).toBe('3');
+    expect(relation.get('backendId')).toBe(8);
+    // Written back unchanged, the project stays as it is.
+    backend.changes.length = 0;
+    await backend.syncChanges('12', toSyncChanges(loaded, project).changes);
+    expect(backend.changes).toEqual([]);
+  });
+
+  it('stay soft-deleted when the backend changes the project and it is applied to the document', async () => {
+    deleteWheel();
+    await writeBack();
+
+    applyProject(doc, await backend.getProject('12'));
+
+    expect(models().get('3')?.get('softDeleted')).toBe(true);
+    expect(relations().get('8')?.get('softDeleted')).toBe(true);
+    expect(relations().get('8')?.get('softDeletedVia')).toBe('3');
+  });
+
+  it('come back with the same IDs when they are restored', async () => {
+    deleteWheel();
+    await writeBack();
+
+    doc.transact(() => {
+      models().get('3')?.set('softDeleted', false);
+      relations().get('8')?.set('softDeleted', false);
+      relations().get('8')?.set('softDeletedVia', null);
+    });
+    await writeBack();
+
+    expect(backend.changes).toEqual(['remove model 3', 'remove relation 8', 'restore model 3', 'restore relation 8']);
+    expect(relations().get('8')?.get('backendId')).toBe(8);
+    expect(project.metaModelsRelation?.map((relation) => relation.id)).toEqual([7, 8]);
+    expect(project.removedMetaModels).toEqual([]);
+  });
+
+  it('keep the IDs of their fine-granular mappings when they are restored', async () => {
+    deleteWheel();
+    await writeBack();
+    doc.transact(() => {
+      models().get('3')?.set('softDeleted', false);
+      relations().get('8')?.set('softDeleted', false);
+      relations().get('8')?.set('softDeletedVia', null);
+    });
+
+    const { changes } = toSyncChanges(doc, project);
+
+    expect(changes.metaModelRelationRequests[1]?.fineGranularMetaModelRelationSet[0]?.id).toBe(81);
+  });
+
+  it('are deleted for good with their relations, and then removed from the document', async () => {
+    deleteWheel();
+    await writeBack();
+
+    models().get('3')?.set('permanentlyDeleted', true);
+    const { changes } = toSyncChanges(doc, project);
+    expect(changes.permanentlyDeletedMetaModelIds).toEqual([3]);
+    expect(changes.removedMetaModelRelationRequests).toBeUndefined();
+    await writeBack();
+
+    expect(backend.changes.slice(-2)).toEqual(['delete model 3', 'delete relation 8']);
+    expect(models().has('3')).toBe(false);
+    expect(relations().has('8')).toBe(false);
+    expect(models().has('2')).toBe(true);
+  });
+
+  it('stay in the document while the permanent deletion is not written back', async () => {
+    deleteWheel();
+    await writeBack();
+    models().get('3')?.set('permanentlyDeleted', true);
+    const { sent } = toSyncChanges(doc, project);
+
+    // The request failed: the backend still has the metamodel.
+    applyBackendState(doc, sent, await backend.getProject('12'), { applied: false });
+
+    expect(models().get('3')?.get('permanentlyDeleted')).toBe(true);
+    expect(relations().has('8')).toBe(true);
   });
 });
 

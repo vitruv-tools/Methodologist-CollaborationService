@@ -6,7 +6,7 @@ import type { Map as YMap, Text as YText } from 'yjs';
  * and their values, so both sides can use it with their own copy of Yjs.
  *
  * ```
- * models     metaModelId → { name, projectMetaModelId, ecoreFileId, genModelFileId, softDeleted, softDeletedVia }
+ * models     metaModelId → { name, projectMetaModelId, ecoreFileId, genModelFileId, softDeleted, softDeletedVia, permanentlyDeleted? }
  * relations  key → { backendId, sourceId, targetId, reactionFileId, fineGranular, softDeleted, softDeletedVia }
  * views      key → { backendId, name, description, fileStorageId, metaModelIds, softDeleted, softDeletedVia }
  * layout     { metaModels: metaModelId → { x, y }, reactions: metaModelId → …, other stored keys }
@@ -21,8 +21,15 @@ import type { Map as YMap, Text as YText } from 'yjs';
  * - Relations and views loaded from the backend are keyed by their backend ID as a string. New ones
  *   are keyed by a new UUID (`crypto.randomUUID()`), and the server fills in `backendId` after it
  *   wrote them back.
- * - Soft-deleted elements stay in the document but are not written back, so the backend deletes
- *   them. Restoring one after the writeback creates it again with a new backend ID.
+ * - Soft-deleted elements stay in the document. A soft-deleted metamodel is left out of the
+ *   writeback, and the backend keeps it as removed, with the project's copy; so does a relation
+ *   deleted together with a metamodel (`softDeletedVia`). Both are loaded again as soft-deleted, and
+ *   restoring them brings back the backend's elements, with the same IDs and copies. Other
+ *   soft-deleted elements (a relation or view deleted itself) are deleted in the backend, and
+ *   restoring one after the writeback creates it again with a new backend ID.
+ * - A client deletes a soft-deleted metamodel for good by setting `permanentlyDeleted`. The next
+ *   writeback deletes it in the backend, with its copy and relations, and then the server removes it
+ *   and its relations from the document.
  * - Only the server writes `status`, `backendId` and the IDs of the project's copy of a metamodel
  *   (`projectMetaModelId`, `ecoreFileId`, `genModelFileId`).
  * - A client change that adds a metamodel, or restores a deleted one, is written back right away
@@ -132,14 +139,20 @@ export interface SoftDeletable {
 export interface ModelFields extends SoftDeletable, CopyFields {
   /** Name of the metamodel in this project. */
   name: string;
+  /**
+   * Set by a client on a soft-deleted metamodel to delete it for good. The server deletes it in the
+   * backend and then removes it from the document. Absent otherwise.
+   */
+  permanentlyDeleted?: boolean;
 }
 
 /**
  * IDs of the project's own copy of a metamodel, which the backend makes when the metamodel is
  * written back. Every member of the project may read the copy's files, unlike those of the library
  * metamodel, which only its owner may read. Set by the server when it loads the project and after
- * each writeback, always as the backend has them: `null` until a new metamodel is written back, and
- * again once its deletion is. A client adds a metamodel without them.
+ * each writeback, always as the backend has them: `null` until a new metamodel is written back. A
+ * removed metamodel keeps them, since the backend keeps its copy. A client adds a metamodel without
+ * them.
  */
 export interface CopyFields {
   /** ID of the copy (`id` in `/details`). */

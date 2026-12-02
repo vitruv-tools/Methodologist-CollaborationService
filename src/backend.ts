@@ -57,6 +57,10 @@ export interface ProjectDetails {
   views?: ViewDetails[] | null;
   /** The canvas positions, stored by the backend without interpreting them; `null` if none. */
   layout?: unknown;
+  /** Metamodels removed from the project that can still be restored, with their copies. */
+  removedMetaModels?: MetaModelDetails[] | null;
+  /** Relations removed together with one of their metamodels. */
+  removedMetaModelsRelation?: RelationDetails[] | null;
   [field: string]: unknown;
 }
 
@@ -91,6 +95,16 @@ export interface SyncChanges {
   metaModelRelationRequests: RelationRequest[];
   viewRequests: ViewRequest[];
   layout?: Record<string, unknown>;
+  /**
+   * Relations the backend keeps as removed instead of deleting them: those deleted together with a
+   * metamodel, so that restoring it brings them back. Left out if there are none.
+   */
+  removedMetaModelRelationRequests?: { sourceId: number; targetId: number }[];
+  /**
+   * Library IDs of metamodels to delete for good, with their copies and relations. A metamodel that
+   * is only left out of `metaModelIds` is kept as removed. Left out if there are none.
+   */
+  permanentlyDeletedMetaModelIds?: number[];
 }
 
 /**
