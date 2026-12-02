@@ -21,6 +21,7 @@ import {
   type CopyFields,
   type ModelFields,
   type RelationFields,
+  type SoftDeletable,
   type ViewFields,
 } from './document.js';
 import { Y } from './yjs.js';
@@ -80,7 +81,8 @@ export interface SyncRequest {
 
 /**
  * Fills an empty document with a project from the backend, as one change with
- * {@link SERVER_ORIGIN}. Turning the document back into a sync request with {@link toSyncChanges}
+ * {@link SERVER_ORIGIN}. Metamodels the backend keeps as removed are soft-deleted, and so are the
+ * relations removed with them, deleted via one of their removed metamodels. Turning the document back into a sync request with {@link toSyncChanges}
  * gives a request that changes nothing in the backend, except for the layout: it gets the
  * `metaModels` and `reactions` maps if it lacks them, values of these two that aren't objects
  * are replaced with empty maps, and entries Yjs can't store are dropped.
@@ -92,30 +94,17 @@ export function fillDocument(doc: Doc, project: ProjectDetails): string[] {
   const skipped: string[] = [];
   doc.transact(() => {
     const models = doc.getMap(MODELS);
-    for (const metaModel of project.metaModels ?? []) {
+    for (const [metaModel, deletion] of projectModels(project)) {
       const id = libraryId(metaModel);
       if (id !== null) {
-        models.set(
-          String(id),
-          element<ModelFields>({ name: metaModel.name ?? '', ...copyFields(metaModel), ...NOT_DELETED }),
-        );
+        models.set(String(id), element<ModelFields>(modelFields(metaModel, deletion)));
       }
     }
 
     const relations = doc.getMap(RELATIONS);
-    for (const relation of project.metaModelsRelation ?? []) {
+    for (const [relation, deletion] of projectRelations(project)) {
       if (isId(relation.id) && isId(relation.sourceId) && isId(relation.targetId)) {
-        relations.set(
-          String(relation.id),
-          element<RelationFields>({
-            backendId: relation.id,
-            sourceId: relation.sourceId,
-            targetId: relation.targetId,
-            reactionFileId: idOrNull(relation.reactionFileStorageId),
-            fineGranular: copyMappings(relation.fineGranularMetaModelRelationSet),
-            ...NOT_DELETED,
-          }),
-        );
+        relations.set(String(relation.id), element<RelationFields>(relationFields(relation, deletion)));
       }
     }
 
@@ -162,7 +151,11 @@ export function fillDocument(doc: Doc, project: ProjectDetails): string[] {
  * backend returned it last.
  *
  * - Soft-deleted elements are left out, and so are relations whose source or target is not a
- *   metamodel of the project, so the backend deletes them.
+ *   metamodel of the project. The backend keeps a left-out metamodel as removed, and deletes the
+ *   other elements; relations deleted together with a metamodel (`softDeletedVia`) are listed in
+ *   `removedMetaModelRelationRequests`, so the backend keeps them as removed too.
+ * - Metamodels marked `permanentlyDeleted` are listed in `permanentlyDeletedMetaModelIds`, so the
+ *   backend deletes them with their copies and relations.
  * - A new fine-granular mapping without reaction file and low-code template (drawn, but not
  *   configured yet), a new relation without reaction file and such mappings, and a new view
  *   without file (or without name and metamodels) are left out: the backend would reject or ignore
@@ -196,7 +189,8 @@ export function toSyncChanges(doc: Doc, known: ProjectDetails): SyncRequest {
 
   const metaModelRelationRequests: RelationRequest[] = [];
   const knownRelations = new Map<string, RelationDetails>();
-  for (const relation of known.metaModelsRelation ?? []) {
+  // A removed relation the backend has is restored with its mappings, so it counts as known.
+  for (const relation of [...(known.removedMetaModelsRelation ?? []), ...(known.metaModelsRelation ?? [])]) {
     knownRelations.set(pairKey(relation.sourceId, relation.targetId), relation);
   }
   for (const [pair, candidates] of readRelations(doc, known, liveModels, problems)) {
@@ -268,6 +262,14 @@ export function toSyncChanges(doc: Doc, known: ProjectDetails): SyncRequest {
     metaModelRelationRequests,
     viewRequests,
   };
+  const removedRelations = readRemovedRelations(doc);
+  if (removedRelations.length > 0) {
+    changes.removedMetaModelRelationRequests = removedRelations;
+  }
+  const permanentlyDeleted = readPermanentlyDeletedModels(doc);
+  if (permanentlyDeleted.length > 0) {
+    changes.permanentlyDeletedMetaModelIds = permanentlyDeleted;
+  }
   const layout = doc.getMap(LAYOUT).toJSON();
   if (!Object.values(layout).every(isEmpty)) {
     const json = asJson(layout);
@@ -297,9 +299,12 @@ export function toSyncChanges(doc: Doc, known: ProjectDetails): SyncRequest {
  *   succeeded, a mapping still as sent gets `regenerate: false`, since the backend regenerated it.
  * - A sent view without a backend ID, or with one the backend doesn't have, gets the ID of the
  *   backend's view with the name sent; a view without name the one with its file and metamodels.
- * - Backend IDs the backend no longer has are removed.
- * - Every metamodel gets the IDs of the project's copy the backend has of it, or `null` if the
- *   backend has none, e.g. after its deletion was written back.
+ * - Backend IDs the backend no longer has are removed. A relation the backend keeps as removed
+ *   keeps its ID.
+ * - Every metamodel gets the IDs of the project's copy the backend has of it, also a removed one,
+ *   or `null` if the backend has none.
+ * - A metamodel marked `permanentlyDeleted` that the backend no longer has is removed from the
+ *   document, with the relations to or from it.
  */
 export function applyBackendState(
   doc: Doc,
@@ -309,7 +314,7 @@ export function applyBackendState(
 ): void {
   doc.transact(() => {
     const copies = new Map<string, MetaModelDetails>();
-    for (const metaModel of project.metaModels ?? []) {
+    for (const metaModel of [...(project.metaModels ?? []), ...(project.removedMetaModels ?? [])]) {
       const id = libraryId(metaModel);
       if (id !== null) {
         copies.set(String(id), metaModel);
@@ -358,7 +363,11 @@ export function applyBackendState(
         }
       }
     }
-    forgetUnknownIds(relations, new Set(backendRelations.map((relation) => relation.id)));
+    forgetUnknownIds(
+      relations,
+      new Set([...backendRelations, ...(project.removedMetaModelsRelation ?? [])].map((relation) => relation.id)),
+    );
+    removePermanentlyDeleted(doc, copies);
 
     const views = doc.getMap(VIEWS);
     const backendViews = project.views ?? [];
@@ -408,7 +417,8 @@ export function applyBackendState(
  * {@link SERVER_ORIGIN}: used when the backend changed the project outside the document. Only the
  * differences are applied, so connected clients receive them like any other change: elements the
  * backend doesn't have are removed, changed fields are set, new elements are added, and unchanged
- * elements, fields and descriptions stay as they are.
+ * elements, fields and descriptions stay as they are. Metamodels and relations the backend keeps as
+ * removed are soft-deleted, like when the project is loaded.
  *
  * Afterwards the document has the backend's state, as if it had been loaded with
  * {@link fillDocument}, except that elements found by their `backendId` keep their keys. The
@@ -424,31 +434,24 @@ export function applyProject(doc: Doc, project: ProjectDetails): string[] {
   doc.transact(() => {
     const models = doc.getMap(MODELS);
     const modelKeys = new Set<string>();
-    for (const metaModel of project.metaModels ?? []) {
+    for (const [metaModel, deletion] of projectModels(project)) {
       const id = libraryId(metaModel);
       if (id !== null) {
         modelKeys.add(String(id));
-        updateElement<ModelFields>(models, String(id), {
-          name: metaModel.name ?? '',
-          ...copyFields(metaModel),
-          ...NOT_DELETED,
-        });
+        updateElement<ModelFields>(models, String(id), modelFields(metaModel, deletion));
       }
     }
     deleteOthers(models, modelKeys);
 
     const relations = doc.getMap(RELATIONS);
     const relationKeys = new ElementKeys(relations);
-    for (const relation of project.metaModelsRelation ?? []) {
+    for (const [relation, deletion] of projectRelations(project)) {
       if (isId(relation.id) && isId(relation.sourceId) && isId(relation.targetId)) {
-        updateElement<RelationFields>(relations, relationKeys.claim(relation.id), {
-          backendId: relation.id,
-          sourceId: relation.sourceId,
-          targetId: relation.targetId,
-          reactionFileId: idOrNull(relation.reactionFileStorageId),
-          fineGranular: copyMappings(relation.fineGranularMetaModelRelationSet),
-          ...NOT_DELETED,
-        });
+        updateElement<RelationFields>(
+          relations,
+          relationKeys.claim(relation.id),
+          relationFields(relation, deletion),
+        );
       }
     }
     deleteOthers(relations, relationKeys.claimed);
@@ -641,7 +644,11 @@ function addsMetaModel(models: YMap<unknown>, event: YEvent<YMap<unknown>>): boo
 }
 
 function isLiveModel(model: unknown): boolean {
-  return model instanceof Y.Map && field<ModelFields>(model, 'softDeleted') !== true;
+  return (
+    model instanceof Y.Map &&
+    field<ModelFields>(model, 'softDeleted') !== true &&
+    field<ModelFields>(model, 'permanentlyDeleted') !== true
+  );
 }
 
 /** Reports why the last writeback failed in `status`, or that it succeeded (`null`). */
@@ -688,11 +695,95 @@ function readModels(doc: Doc, known: ProjectDetails, problems: string[]): Map<nu
       }
       continue;
     }
-    if (field<ModelFields>(model, 'softDeleted') !== true) {
+    if (isLiveModel(model)) {
       live.set(id, model);
     }
   }
   return live;
+}
+
+/**
+ * Returns the relations deleted together with a metamodel that is soft-deleted but not deleted for
+ * good, as source and target, once per pair: the backend keeps them as removed.
+ */
+function readRemovedRelations(doc: Doc): { sourceId: number; targetId: number }[] {
+  const models = doc.getMap(MODELS);
+  const isRemovedModel = (key: unknown) => {
+    const model = typeof key === 'string' ? models.get(key) : undefined;
+    return (
+      model instanceof Y.Map &&
+      field<ModelFields>(model, 'softDeleted') === true &&
+      field<ModelFields>(model, 'permanentlyDeleted') !== true
+    );
+  };
+  const isKeptModel = (id: number) => {
+    const model = models.get(String(id));
+    return model instanceof Y.Map && field<ModelFields>(model, 'permanentlyDeleted') !== true;
+  };
+  const pairs = new Map<string, { sourceId: number; targetId: number }>();
+  for (const [, relation] of sortedEntries(doc.getMap(RELATIONS))) {
+    if (!(relation instanceof Y.Map) || field<RelationFields>(relation, 'softDeleted') !== true) {
+      continue;
+    }
+    const sourceId = idOrNull(field<RelationFields>(relation, 'sourceId'));
+    const targetId = idOrNull(field<RelationFields>(relation, 'targetId'));
+    if (
+      sourceId !== null &&
+      targetId !== null &&
+      isRemovedModel(field<RelationFields>(relation, 'softDeletedVia')) &&
+      isKeptModel(sourceId) &&
+      isKeptModel(targetId)
+    ) {
+      pairs.set(pairKey(sourceId, targetId), { sourceId, targetId });
+    }
+  }
+  return [...pairs.values()];
+}
+
+/** Returns the library IDs of the metamodels a client marked `permanentlyDeleted`, sorted. */
+function readPermanentlyDeletedModels(doc: Doc): number[] {
+  const ids: number[] = [];
+  for (const [key, model] of doc.getMap(MODELS).entries()) {
+    const id = parseId(key);
+    if (id !== null && model instanceof Y.Map && field<ModelFields>(model, 'permanentlyDeleted') === true) {
+      ids.push(id);
+    }
+  }
+  return ids.sort((a, b) => a - b);
+}
+
+/**
+ * Removes the metamodels marked `permanentlyDeleted` that the backend no longer has (`copies` lists
+ * those it has, live or removed), with the relations to or from them.
+ */
+function removePermanentlyDeleted(doc: Doc, copies: Map<string, MetaModelDetails>): void {
+  const models = doc.getMap(MODELS);
+  const gone = new Set<number>();
+  for (const [key, model] of [...models.entries()]) {
+    const id = parseId(key);
+    if (
+      id !== null &&
+      model instanceof Y.Map &&
+      field<ModelFields>(model, 'permanentlyDeleted') === true &&
+      !copies.has(key)
+    ) {
+      gone.add(id);
+      models.delete(key);
+    }
+  }
+  if (gone.size === 0) {
+    return;
+  }
+  const relations = doc.getMap(RELATIONS);
+  for (const [key, relation] of [...relations.entries()]) {
+    if (
+      relation instanceof Y.Map &&
+      (gone.has(field<RelationFields>(relation, 'sourceId') as number) ||
+        gone.has(field<RelationFields>(relation, 'targetId') as number))
+    ) {
+      relations.delete(key);
+    }
+  }
 }
 
 /**
@@ -928,7 +1019,52 @@ function isSameMapping(
   return !exact || canonical(parameters) === canonical(candidateParameters);
 }
 
-const NOT_DELETED = { softDeleted: false, softDeletedVia: null };
+const NOT_DELETED: SoftDeletable = { softDeleted: false, softDeletedVia: null };
+
+/** The metamodels of a project with their soft-delete fields: those the backend removed are deleted. */
+function projectModels(project: ProjectDetails): [MetaModelDetails, SoftDeletable][] {
+  const removed: SoftDeletable = { softDeleted: true, softDeletedVia: null };
+  return [
+    ...(project.metaModels ?? []).map((model): [MetaModelDetails, SoftDeletable] => [model, NOT_DELETED]),
+    ...(project.removedMetaModels ?? []).map((model): [MetaModelDetails, SoftDeletable] => [model, removed]),
+  ];
+}
+
+/**
+ * The relations of a project with their soft-delete fields: those the backend removed are deleted
+ * via one of their removed metamodels, the source if both are removed.
+ */
+function projectRelations(project: ProjectDetails): [RelationDetails, SoftDeletable][] {
+  const removedModels = new Set((project.removedMetaModels ?? []).map(libraryId));
+  const via = (relation: RelationDetails): string | null => {
+    if (removedModels.has(relation.sourceId)) {
+      return String(relation.sourceId);
+    }
+    return removedModels.has(relation.targetId) ? String(relation.targetId) : null;
+  };
+  return [
+    ...(project.metaModelsRelation ?? []).map((relation): [RelationDetails, SoftDeletable] => [relation, NOT_DELETED]),
+    ...(project.removedMetaModelsRelation ?? []).map((relation): [RelationDetails, SoftDeletable] => [
+      relation,
+      { softDeleted: true, softDeletedVia: via(relation) },
+    ]),
+  ];
+}
+
+function modelFields(metaModel: MetaModelDetails, deletion: SoftDeletable): ModelFields {
+  return { name: metaModel.name ?? '', ...copyFields(metaModel), ...deletion };
+}
+
+function relationFields(relation: RelationDetails, deletion: SoftDeletable): RelationFields {
+  return {
+    backendId: relation.id,
+    sourceId: relation.sourceId,
+    targetId: relation.targetId,
+    reactionFileId: idOrNull(relation.reactionFileStorageId),
+    fineGranular: copyMappings(relation.fineGranularMetaModelRelationSet),
+    ...deletion,
+  };
+}
 
 /** The copy fields of a metamodel the backend has no copy of. */
 const NO_COPY: CopyFields = { projectMetaModelId: null, ecoreFileId: null, genModelFileId: null };
