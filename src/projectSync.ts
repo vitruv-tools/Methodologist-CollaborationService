@@ -758,8 +758,9 @@ function readPermanentlyDeletedModels(doc: Doc): number[] {
  */
 function removePermanentlyDeleted(doc: Doc, copies: Map<string, MetaModelDetails>): void {
   const models = doc.getMap(MODELS);
-  const gone = new Set<number>();
-  for (const [key, model] of [...models.entries()]) {
+  // Keys are collected first, so that no map is changed while it is iterated.
+  const gone = new Map<string, number>();
+  for (const [key, model] of models.entries()) {
     const id = parseId(key);
     if (
       id !== null &&
@@ -767,23 +768,26 @@ function removePermanentlyDeleted(doc: Doc, copies: Map<string, MetaModelDetails
       field<ModelFields>(model, 'permanentlyDeleted') === true &&
       !copies.has(key)
     ) {
-      gone.add(id);
-      models.delete(key);
+      gone.set(key, id);
     }
   }
   if (gone.size === 0) {
     return;
   }
+  const goneIds = new Set(gone.values());
   const relations = doc.getMap(RELATIONS);
-  for (const [key, relation] of [...relations.entries()]) {
+  const goneRelations: string[] = [];
+  for (const [key, relation] of relations.entries()) {
     if (
       relation instanceof Y.Map &&
-      (gone.has(field<RelationFields>(relation, 'sourceId') as number) ||
-        gone.has(field<RelationFields>(relation, 'targetId') as number))
+      (goneIds.has(field<RelationFields>(relation, 'sourceId') as number) ||
+        goneIds.has(field<RelationFields>(relation, 'targetId') as number))
     ) {
-      relations.delete(key);
+      goneRelations.push(key);
     }
   }
+  gone.forEach((_id, key) => models.delete(key));
+  goneRelations.forEach((key) => relations.delete(key));
 }
 
 /**
