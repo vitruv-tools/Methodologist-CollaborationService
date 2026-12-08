@@ -18,9 +18,14 @@ export interface Config {
 export interface KeycloakConfig {
   /**
    * Base URL of Keycloak without a trailing slash, e.g. `http://localhost:7668`. Must be the URL the
-   * backend gets its tokens from, since that is their issuer.
+   * backend gets its tokens from, since that is their issuer, unless `issuer` is set.
    */
   url: string;
+  /**
+   * Issuer of the backend's tokens without a trailing slash, if it isn't `{url}/realms/{realm}`, e.g.
+   * because Keycloak has a fixed public hostname but is reached at an internal URL.
+   */
+  issuer?: string;
   realm: string;
   clientId: string;
   /** Secret of the client. Never log it. */
@@ -53,6 +58,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       : DEFAULT_BACKEND_URL,
     keycloak: {
       url: parseHttpUrl('KEYCLOAK_URL', env.KEYCLOAK_URL ?? ''),
+      issuer: isSet(env.KEYCLOAK_ISSUER)
+        ? parseHttpUrl('KEYCLOAK_ISSUER', env.KEYCLOAK_ISSUER)
+        : undefined,
       realm: isSet(env.KEYCLOAK_REALM) ? env.KEYCLOAK_REALM.trim() : DEFAULT_KEYCLOAK_REALM,
       clientId: isSet(env.KEYCLOAK_CLIENT_ID)
         ? env.KEYCLOAK_CLIENT_ID.trim()

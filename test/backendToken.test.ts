@@ -108,6 +108,30 @@ describe('a token that is not valid', () => {
   });
 });
 
+describe('with an explicit issuer', () => {
+  const issuer = `https://public.example/auth/realms/${REALM}`;
+
+  beforeEach(() => {
+    verifier = createBackendTokenVerifier({ url: keycloak.url, realm: REALM, issuer, timeoutMs: 300 });
+  });
+
+  it('a token of that issuer is accepted, with the keys fetched from the Keycloak URL', async () => {
+    const token = await keycloak.signToken({ roles: [BACKEND_ROLE], issuer });
+
+    await expect(verifier.verify(`Bearer ${token}`)).resolves.toBeUndefined();
+    expect(keycloak.requests.map((request) => request.path)).toEqual([CERTS_PATH]);
+  });
+
+  it('a token with the Keycloak URL as issuer is rejected with 401', async () => {
+    const token = await keycloak.signToken({
+      roles: [BACKEND_ROLE],
+      issuer: `${keycloak.url}/realms/${REALM}`,
+    });
+
+    expect(await statusOf(`Bearer ${token}`)).toBe(401);
+  });
+});
+
 describe("Keycloak's keys", () => {
   it('are unavailable (503) if Keycloak is not reachable', async () => {
     const token = await keycloak.signToken({ roles: [BACKEND_ROLE] });
