@@ -103,6 +103,27 @@ describe('loadConfig for Keycloak', () => {
     });
   });
 
+  it('has no issuer when KEYCLOAK_ISSUER is not set or empty', () => {
+    expect(load().keycloak.issuer).toBeUndefined();
+    expect(load({ KEYCLOAK_ISSUER: ' ' }).keycloak.issuer).toBeUndefined();
+  });
+
+  it('reads KEYCLOAK_ISSUER trimmed and without trailing slashes', () => {
+    const config = load({ KEYCLOAK_ISSUER: ' https://public.example/auth/realms/methodologist// ' });
+
+    expect(config.keycloak.issuer).toBe('https://public.example/auth/realms/methodologist');
+    expect(config.keycloak.url).toBe('http://localhost:7668');
+  });
+
+  it.each(['methodologist', 'ftp://public.example/realms/methodologist'])(
+    'rejects KEYCLOAK_ISSUER=%s',
+    (value) => {
+      expect(() => load({ KEYCLOAK_ISSUER: value })).toThrow(
+        'KEYCLOAK_ISSUER must be an http or https URL',
+      );
+    },
+  );
+
   it('rejects an invalid KEYCLOAK_URL without naming the secret', () => {
     expect(() => load({ KEYCLOAK_URL: 'keycloak' })).toThrow(
       new Error('KEYCLOAK_URL must be an http or https URL, but is "keycloak"'),

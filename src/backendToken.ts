@@ -34,9 +34,14 @@ export interface BackendTokenVerifier {
 }
 
 export interface BackendTokenOptions {
-  /** Base URL of Keycloak without a trailing slash, the same the backend gets its token from. */
+  /**
+   * Base URL of Keycloak without a trailing slash, where its public keys are fetched. The same the
+   * backend gets its token from, unless `issuer` is set.
+   */
   url: string;
   realm: string;
+  /** Issuer the tokens must have. Defaults to `{url}/realms/{realm}`. */
+  issuer?: string;
   /** Defaults to {@link DEFAULT_KEYS_TIMEOUT_MS}. */
   timeoutMs?: number;
 }
@@ -61,12 +66,13 @@ const INVALID_TOKEN_ERRORS = [
  * Creates the verifier of the backend's tokens. Keycloak's public keys are fetched from its certs
  * endpoint when first needed and cached; they are fetched again when a token names an unknown key.
  *
- * The issuer of a token is the Keycloak URL its client got it from, so `url` must be the URL the
- * backend uses, otherwise every token is rejected with `401`.
+ * The issuer of a token is the Keycloak URL its client got it from, or Keycloak's public URL if it
+ * has a fixed hostname. So either `url` must be that URL or `issuer` must be set (`KEYCLOAK_ISSUER`),
+ * otherwise every token is rejected with `401`.
  */
 export function createBackendTokenVerifier(options: BackendTokenOptions): BackendTokenVerifier {
   const { url, realm, timeoutMs = DEFAULT_KEYS_TIMEOUT_MS } = options;
-  const issuer = `${url}/realms/${realm}`;
+  const issuer = options.issuer ?? `${url}/realms/${realm}`;
   const keys = createRemoteJWKSet(
     new URL(`${url}/realms/${encodeURIComponent(realm)}/protocol/openid-connect/certs`),
     { timeoutDuration: timeoutMs },

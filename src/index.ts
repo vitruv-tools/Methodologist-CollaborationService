@@ -21,6 +21,7 @@ const backend = createBackendClient({
 const backendTokens = createBackendTokenVerifier({
   url: config.keycloak.url,
   realm: config.keycloak.realm,
+  issuer: config.keycloak.issuer,
 });
 const server = createCollaborationServer({ backendUrl: config.backendUrl, backend, backendTokens });
 
