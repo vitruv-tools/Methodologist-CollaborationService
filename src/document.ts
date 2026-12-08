@@ -6,7 +6,7 @@ import type { Map as YMap, Text as YText } from 'yjs';
  * and their values, so both sides can use it with their own copy of Yjs.
  *
  * ```
- * models     metaModelId → { name, softDeleted, softDeletedVia }
+ * models     metaModelId → { name, projectMetaModelId, ecoreFileId, genModelFileId, softDeleted, softDeletedVia, permanentlyDeleted? }
  * relations  key → { backendId, sourceId, targetId, reactionFileId, fineGranular, softDeleted, softDeletedVia }
  * views      key → { backendId, name, description, fileStorageId, metaModelIds, softDeleted, softDeletedVia }
  * layout     { metaModels: metaModelId → { x, y }, reactions: metaModelId → …, other stored keys }
@@ -21,9 +21,20 @@ import type { Map as YMap, Text as YText } from 'yjs';
  * - Relations and views loaded from the backend are keyed by their backend ID as a string. New ones
  *   are keyed by a new UUID (`crypto.randomUUID()`), and the server fills in `backendId` after it
  *   wrote them back.
- * - Soft-deleted elements stay in the document but are not written back, so the backend deletes
- *   them. Restoring one after the writeback creates it again with a new backend ID.
- * - Only the server writes `status` and `backendId`.
+ * - Soft-deleted elements stay in the document. A soft-deleted metamodel is left out of the
+ *   writeback, and the backend keeps it as removed, with the project's copy; so does a relation
+ *   deleted together with a metamodel (`softDeletedVia`). Both are loaded again as soft-deleted, and
+ *   restoring them brings back the backend's elements, with the same IDs and copies. Other
+ *   soft-deleted elements (a relation or view deleted itself) are deleted in the backend, and
+ *   restoring one after the writeback creates it again with a new backend ID.
+ * - A client deletes a soft-deleted metamodel for good by setting `permanentlyDeleted`. The next
+ *   writeback deletes it in the backend, with its copy and relations, and then the server removes it
+ *   and its relations from the document.
+ * - Only the server writes `status`, `backendId` and the IDs of the project's copy of a metamodel
+ *   (`projectMetaModelId`, `ecoreFileId`, `genModelFileId`).
+ * - A client change that adds a metamodel, or restores a deleted one, is written back right away
+ *   instead of after the usual delay, so that the backend creates the project's copy and the
+ *   server can fill in its IDs for the other users.
  * - When the backend changes a project outside the document (e.g. a version restore), the server
  *   applies the differences to the document as one change. The backend wins: changes not written
  *   back yet are dropped. Elements, fields and descriptions that didn't change stay as they are.
@@ -58,9 +69,60 @@ export const EPOCH = 'epoch' satisfies keyof StatusFields;
 export const EPOCH_PARAM = 'epoch';
 /**
  * WebSocket close code with which the server closes the connection of a client whose document
- * belongs to an earlier room of the project (see {@link StatusFields.epoch}).
+ * belongs to an earlier room of the project that is no longer kept (see {@link StatusFields.epoch}).
+ * Changes made in that document and not sent yet are lost.
  */
 export const OUTDATED_DOCUMENT_CLOSE_CODE = 4409;
+/**
+ * WebSocket close code with which the server closes the connections of a project that was moved to
+ * the trash or deleted. Changes that weren't written back are lost. A connection to a project the
+ * backend doesn't have is refused with it too (close reason `Project removed`), until the project
+ * is restored from the trash, so clients shouldn't reconnect on their own.
+ */
+export const PROJECT_REMOVED_CLOSE_CODE = 4410;
+/**
+ * WebSocket close code with which the server closes the connections of a user who is no longer a
+ * member of the project (removed, or account deleted; close reason `Access revoked`). Changes not
+ * sent yet are lost. A connection of a user without access is refused with it too (close reason
+ * `No access`), so clients must not reconnect on their own.
+ */
+export const ACCESS_REVOKED_CLOSE_CODE = 4403;
+/**
+ * WebSocket close code with which the server refuses a connection whose URL is invalid, e.g. its
+ * room name. Connecting again can't help. Close reason: `Bad request`.
+ *
+ * The server refuses a connection by accepting it and closing it right away, without joining the
+ * room: browsers can read close codes, but not the status of a rejected handshake.
+ */
+export const BAD_REQUEST_CLOSE_CODE = 4400;
+/**
+ * WebSocket close code with which the server refuses a connection without an access token, or with
+ * one the backend doesn't accept (e.g. an expired one). Clients renew the token and connect again;
+ * if it is still refused, the user has to sign in again. Close reason: `Unauthorized`.
+ */
+export const UNAUTHORIZED_CLOSE_CODE = 4401;
+/**
+ * WebSocket close code with which the server refuses a connection after an unexpected error.
+ * Close reason: `Server error`.
+ *
+ * Like the other codes from `4500` to `4599`, it lets y-websocket 3 clients reconnect, with a
+ * growing delay.
+ */
+export const SERVER_ERROR_CLOSE_CODE = 4500;
+/**
+ * WebSocket close code with which the server refuses a connection because the backend failed or
+ * didn't answer in time, or the project could not be loaded. Connecting again later may work.
+ * Close reason: `Unavailable`.
+ */
+export const UNAVAILABLE_CLOSE_CODE = 4503;
+/**
+ * WebSocket close code with which the server closes the connections of a user who may now only
+ * view the project. Clients ask the backend for the role again and connect with a new, empty
+ * document (no epoch), because the role is applied at connect. Close reason: `Role changed`.
+ *
+ * Like the other codes from `4400` to `4499`, it makes y-websocket 3 clients stop reconnecting.
+ */
+export const ROLE_CHANGED_CLOSE_CODE = 4412;
 
 /** Fields every element has. */
 export interface SoftDeletable {
@@ -74,9 +136,31 @@ export interface SoftDeletable {
 }
 
 /** Fields of a metamodel (a `Y.Map` in {@link MODELS}). */
-export interface ModelFields extends SoftDeletable {
+export interface ModelFields extends SoftDeletable, CopyFields {
   /** Name of the metamodel in this project. */
   name: string;
+  /**
+   * Set by a client on a soft-deleted metamodel to delete it for good. The server deletes it in the
+   * backend and then removes it from the document. Absent otherwise.
+   */
+  permanentlyDeleted?: boolean;
+}
+
+/**
+ * IDs of the project's own copy of a metamodel, which the backend makes when the metamodel is
+ * written back. Every member of the project may read the copy's files, unlike those of the library
+ * metamodel, which only its owner may read. Set by the server when it loads the project and after
+ * each writeback, always as the backend has them: `null` until a new metamodel is written back. A
+ * removed metamodel keeps them, since the backend keeps its copy. A client adds a metamodel without
+ * them.
+ */
+export interface CopyFields {
+  /** ID of the copy (`id` in `/details`). */
+  projectMetaModelId: number | null;
+  /** ID of the copy's ecore file. */
+  ecoreFileId: number | null;
+  /** ID of the copy's genmodel file, `null` if it has none. */
+  genModelFileId: number | null;
 }
 
 /** Fields of a relation between two metamodels (a `Y.Map` in {@link RELATIONS}). */
@@ -140,11 +224,14 @@ export interface StatusFields {
   /** Why the last writeback failed; `null` after a successful one. */
   writebackError: string | null;
   /**
-   * Random ID of the room, new each time the server creates the room (after everyone left, or after
-   * a restart). Clients send it as the `epoch` parameter when they reconnect with a document that
-   * isn't empty. If it isn't the current room's, the server closes the connection with code
-   * `4409` without taking anything from the document; the client then starts again with a new,
-   * empty document. Otherwise the outdated document would bring back what was deleted since.
+   * Random ID of the room's document. A room opened again from the kept document of its dropped
+   * room keeps it; the server creates a new one only when it loads the project into a new document
+   * (no document kept anymore, e.g. after a restart). Clients send it as the `epoch` parameter when
+   * they reconnect with a document that isn't empty, so the changes they made offline are merged.
+   * If it is neither the current room's nor that of a kept document, the server closes the
+   * connection with code `4409` without taking anything from the document; the client then starts
+   * again with a new, empty document. Otherwise the outdated document would bring back what was
+   * deleted since, because it can't be merged into a new document.
    */
   epoch: string;
 }

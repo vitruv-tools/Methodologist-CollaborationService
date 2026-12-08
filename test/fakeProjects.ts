@@ -1,3 +1,4 @@
+import type { Role } from '../src/access.js';
 import {
   BackendError,
   type BackendClient,
@@ -11,6 +12,9 @@ interface StoredModel {
   id: number;
   sourceId: number;
   name: string;
+  /** Files of the project's copy; a copy made by a sync request gets new ones. */
+  ecoreFileId?: number;
+  genModelFileId?: number;
 }
 
 interface StoredView {
@@ -29,7 +33,22 @@ export interface StoredProject {
   relations: RelationDetails[];
   views: StoredView[];
   layout: unknown;
+  /** Metamodels removed from the project, with their copies; they can be restored. */
+  removedMetaModels: StoredModel[];
+  /** Relations removed together with one of their metamodels. */
+  removedRelations: RelationDetails[];
 }
+
+/**
+ * Members of every project until a test changes them, by user ID: the users of the tokens `owner`,
+ * `member`, `viewer` and `member2` in the server tests.
+ */
+export const DEFAULT_MEMBERS: ReadonlyMap<string, Role> = new Map([
+  ['1', 'OWNER'],
+  ['2', 'MEMBER'],
+  ['3', 'VIEWER'],
+  ['4', 'MEMBER'],
+]);
 
 /** What the fake backend answers or does instead of handling a call normally. */
 export type Interruption =
@@ -40,9 +59,12 @@ export type Interruption =
 /**
  * An in-memory backend for the collaboration server. It handles `sync-changes` like the real
  * backend does in the cases the tests use: relations are matched by their pair of metamodels,
- * views by ID, then name, then file and metamodels, and everything a request doesn't contain is
- * deleted. Every change it makes is listed in {@link changes}, so a request that changes nothing
- * leaves it empty.
+ * views by ID, then name, then file and metamodels. A metamodel a request leaves out is removed
+ * and keeps its copy, and is restored with it when a request contains it again; it is deleted only
+ * if the request lists it in `permanentlyDeletedMetaModelIds`. A relation a request leaves out is
+ * kept as removed if the request lists it in `removedMetaModelRelationRequests`; everything else a
+ * request doesn't contain is deleted. Every change it makes is listed in {@link changes}, so a request that changes nothing
+ * leaves it empty. It also lists the members of a project, see {@link membersOf}.
  */
 export class FakeProjects implements BackendClient {
   readonly projects = new Map<string, StoredProject>();
@@ -58,6 +80,12 @@ export class FakeProjects implements BackendClient {
   readonly nextLoads: Interruption[] = [];
   /** Interruptions of the next sync requests, in order. */
   readonly nextSyncs: Interruption[] = [];
+  /** IDs of the projects whose members were loaded, in order. */
+  readonly memberLoads: string[] = [];
+  /** Interruptions of the next loads of members, in order. */
+  readonly nextMemberLoads: Interruption[] = [];
+  /** Members of the projects, by user ID; see {@link membersOf}. */
+  private readonly members = new Map<string, Map<string, Role>>();
   private nextId = 1000;
   /**
    * Reaction files generated for low-code mappings, by relation pair, elements and template: the
@@ -73,6 +101,8 @@ export class FakeProjects implements BackendClient {
       relations: [],
       views: [],
       layout: null,
+      removedMetaModels: [],
+      removedRelations: [],
       ...structuredClone(project),
     };
     this.projects.set(projectId, stored);
@@ -103,7 +133,38 @@ export class FakeProjects implements BackendClient {
         assignedModels: view.metaModelIds.map(toModel),
       })),
       layout: project.layout,
+      removedMetaModels: project.removedMetaModels.map((model) => ({ ...model })),
+      removedMetaModelsRelation: project.removedRelations,
     });
+  }
+
+  /**
+   * The members of a project by user ID, starting with {@link DEFAULT_MEMBERS}. Tests change the
+   * returned map to remove members or change their roles; the server tests also answer
+   * `GET /api/v1/vsums/{id}/details` from it.
+   */
+  membersOf(projectId: string): Map<string, Role> {
+    let members = this.members.get(projectId);
+    if (members === undefined) {
+      members = new Map(DEFAULT_MEMBERS);
+      this.members.set(projectId, members);
+    }
+    return members;
+  }
+
+  /**
+   * Answers with the members a project has when it is asked, like the real backend: members
+   * changed while an interruption holds the answer back are only in the next answer.
+   */
+  async getMembers(projectId: string): Promise<Map<string, Role>> {
+    this.memberLoads.push(projectId);
+    const missing = this.missing.has(projectId);
+    const members = new Map(this.membersOf(projectId));
+    await this.interrupt(this.nextMemberLoads);
+    if (missing) {
+      throw new BackendError(404, 'The backend answered GET with status 404');
+    }
+    return members;
   }
 
   async syncChanges(projectId: string, changes: SyncChanges): Promise<void> {
@@ -139,18 +200,45 @@ export class FakeProjects implements BackendClient {
 
   private applyModels(project: StoredProject, changes: SyncChanges, log: string[]): void {
     const desired = new Set(changes.metaModelIds);
+    const deleted = new Set((changes.permanentlyDeletedMetaModelIds ?? []).filter((id) => !desired.has(id)));
     for (const model of project.metaModels.filter((model) => !desired.has(model.sourceId))) {
-      log.push(`delete model ${model.sourceId}`);
+      if (deleted.has(model.sourceId)) {
+        log.push(`delete model ${model.sourceId}`);
+      } else {
+        project.removedMetaModels.push(model);
+        log.push(`remove model ${model.sourceId}`);
+      }
     }
     project.metaModels = project.metaModels.filter((model) => desired.has(model.sourceId));
+    for (const model of project.removedMetaModels.filter((model) => deleted.has(model.sourceId))) {
+      log.push(`delete model ${model.sourceId}`);
+    }
+    project.removedMetaModels = project.removedMetaModels.filter((model) => !deleted.has(model.sourceId));
     for (const sourceId of desired) {
       const name = changes.metaModelNames[String(sourceId)];
       if (name !== undefined && name.trim() === '') {
         throw new BackendError(400, 'status 400', 'metaModelNames: must not be blank');
       }
+      const removed = project.removedMetaModels.find((candidate) => candidate.sourceId === sourceId);
+      if (removed !== undefined) {
+        // Restored with its copy, and its stored name unless the request has one.
+        project.removedMetaModels = project.removedMetaModels.filter((candidate) => candidate !== removed);
+        project.metaModels.push(removed);
+        if (name !== undefined) {
+          removed.name = name;
+        }
+        log.push(`restore model ${sourceId}`);
+        continue;
+      }
       const model = project.metaModels.find((candidate) => candidate.sourceId === sourceId);
       if (model === undefined) {
-        project.metaModels.push({ id: this.nextId++, sourceId, name: name ?? `Model ${sourceId}` });
+        project.metaModels.push({
+          id: this.nextId++,
+          sourceId,
+          name: name ?? `Model ${sourceId}`,
+          ecoreFileId: this.nextId++,
+          genModelFileId: this.nextId++,
+        });
         log.push(`add model ${sourceId}`);
       } else if (name !== undefined && name !== model.name) {
         model.name = name;
@@ -161,6 +249,16 @@ export class FakeProjects implements BackendClient {
 
   private applyRelations(project: StoredProject, changes: SyncChanges, log: string[]): void {
     const models = new Set(project.metaModels.map((model) => model.sourceId));
+    const allModels = new Set([...models, ...project.removedMetaModels.map((model) => model.sourceId)]);
+    const pairOf = (relation: { sourceId: number; targetId: number }) => `${relation.sourceId}:${relation.targetId}`;
+    const keptRemovedPairs = new Set((changes.removedMetaModelRelationRequests ?? []).map(pairOf));
+    const desiredPairs = new Set(changes.metaModelRelationRequests.map(pairOf));
+    // Removed relations of a pair that is desired again are restored, and updated like any other.
+    for (const relation of project.removedRelations.filter((candidate) => desiredPairs.has(pairOf(candidate)))) {
+      project.relations.push(relation);
+      log.push(`restore relation ${relation.id}`);
+    }
+    project.removedRelations = project.removedRelations.filter((candidate) => !desiredPairs.has(pairOf(candidate)));
     const pairs = new Set<string>();
     const kept: RelationDetails[] = [];
     for (const request of changes.metaModelRelationRequests) {
@@ -199,10 +297,22 @@ export class FakeProjects implements BackendClient {
       );
       kept.push(relation);
     }
+    // A relation is kept as removed only while both of its metamodels are still in the project.
+    const keepsRemoved = (relation: RelationDetails) =>
+      keptRemovedPairs.has(pairOf(relation)) && allModels.has(relation.sourceId) && allModels.has(relation.targetId);
     for (const relation of project.relations.filter((candidate) => !kept.includes(candidate))) {
-      log.push(`delete relation ${relation.id}`);
+      if (keepsRemoved(relation)) {
+        project.removedRelations.push(relation);
+        log.push(`remove relation ${relation.id}`);
+      } else {
+        log.push(`delete relation ${relation.id}`);
+      }
     }
     project.relations = kept;
+    for (const relation of project.removedRelations.filter((candidate) => !keepsRemoved(candidate))) {
+      log.push(`delete relation ${relation.id}`);
+    }
+    project.removedRelations = project.removedRelations.filter(keepsRemoved);
   }
 
   private applyMappings(

@@ -7,12 +7,14 @@ import {
   applyProject,
   DocumentError,
   fillDocument,
+  onAddedMetaModel,
   SERVER_ORIGIN,
   setWritebackError,
   toSyncChanges,
   type SentState,
 } from './projectSync.js';
 import { ServiceTokenError } from './serviceToken.js';
+import { Y } from './yjs.js';
 import {
   createWriteback,
   DEFAULT_WRITEBACK_TIMINGS,
@@ -25,26 +27,66 @@ export interface RoomsOptions {
   backend: BackendClient;
   /** Defaults to {@link DEFAULT_WRITEBACK_TIMINGS}. */
   writeback?: Partial<WritebackTimings>;
+  /** Defaults to {@link DEFAULT_DORMANT_ROOMS}. */
+  dormantRooms?: Partial<DormantRoomOptions>;
 }
+
+/**
+ * How the documents of dropped rooms are kept, so that a client that was offline meanwhile can
+ * still send its changes; see {@link createRooms}.
+ */
+export interface DormantRoomOptions {
+  /** How long the document of a dropped room is kept. `0` keeps none. */
+  ttlMs: number;
+  /** How many documents of dropped rooms are kept at most; the oldest is forgotten first. */
+  maxRooms: number;
+  /**
+   * How long one document (one epoch) is used at most, from when the project was loaded into it.
+   * Its Yjs history (every overwritten value, every client) only grows, so a room dropped after that
+   * is not kept, and the next join loads the project into a new, compact document.
+   */
+  maxAgeMs: number;
+  /** The current time in milliseconds, which the other options are measured with. */
+  now: () => number;
+}
+
+/** A day, at most 500 projects (a project's document is small), and a week per document. */
+export const DEFAULT_DORMANT_ROOMS: DormantRoomOptions = {
+  ttlMs: 24 * 60 * 60 * 1000,
+  maxRooms: 500,
+  maxAgeMs: 7 * 24 * 60 * 60 * 1000,
+  now: Date.now,
+};
 
 /** A room a connection uses: the shared document of one project. */
 export interface JoinedRoom {
   readonly doc: WSSharedDoc;
+  /**
+   * Whether the room was dropped since it was joined, e.g. because its project was removed (see
+   * {@link Rooms.remove}); a later join gets a new room. A connection must not be set up for a
+   * dropped room: y-websocket would give it the document it has under the room's name now, a new
+   * one that no room loads or writes back, or the new room's.
+   */
+  readonly dropped: boolean;
   /** Ends this use of the room. Further calls do nothing. */
   release(): void;
 }
 
 export interface Rooms {
   /**
-   * Joins the room of a project. The first join loads the project into a new document; later ones
-   * wait for that. Every join must be released when its connection ends.
+   * Joins the room of a project. The first join loads the project into a new document, or into the
+   * kept document of the project's dropped room (see {@link createRooms}); later ones wait for that.
+   * Every join must be released when its connection ends.
    *
    * `epoch` is the epoch of the client's document, if it has one (see `StatusFields.epoch`). Then
-   * the client may only join the current room with that epoch: it never creates or loads one.
+   * the client may only join the current room with that epoch, or open the room again from a kept
+   * document with that epoch: it never creates a room with a new epoch.
    *
    * @throws BackendError or ServiceTokenError if loading the project failed
    * @throws RoomsClosedError if the rooms are being closed
-   * @throws OutdatedDocumentError if `epoch` is given but isn't the current room's
+   * @throws OutdatedDocumentError if `epoch` is given but is neither the current room's nor that of
+   *     the project's kept document
+   * @throws ProjectRemovedError if the project was removed while it was loading
    */
   join(roomName: string, projectId: string, epoch?: string): Promise<JoinedRoom>;
   /**
@@ -68,11 +110,33 @@ export interface Rooms {
    * done; never rejects.
    */
   reload(roomName: string): Promise<void>;
+  /**
+   * Drops the room of a project that was moved to the trash or deleted, without writing it back:
+   * the backend has no project to write it to anymore, so changes that weren't written back are
+   * lost. A running reload stops, and users whose join is still loading the project are rejected
+   * with {@link ProjectRemovedError}.
+   *
+   * The backend is asked for the project first, and the room is dropped only if it answers `404`.
+   * So a notification that arrives late or twice, e.g. after the project was restored from the
+   * trash and opened again, leaves the room alone. Does nothing, without asking the backend, if the
+   * project has no room. The kept document of a room dropped before the project was removed stays
+   * (see {@link createRooms}): everything in it was written back, so a restored project opens from
+   * it again, and clients that were offline still merge their changes.
+   *
+   * The connections still using a dropped room must be closed by the caller; their joins must still
+   * be released. Joins whose connection isn't set up yet see it in {@link JoinedRoom.dropped}. The
+   * next join opens a new room, e.g. after the project was restored.
+   *
+   * Resolves with whether a room was dropped.
+   *
+   * @throws BackendError or ServiceTokenError if the backend could not be asked; the room is kept
+   */
+  remove(roomName: string): Promise<boolean>;
 }
 
 /**
- * Thrown by {@link Rooms.join} for a document of a room that no longer exists: its epoch isn't the
- * current room's, or the project has no room.
+ * Thrown by {@link Rooms.join} for a document of a room that no longer exists: its epoch is neither
+ * the current room's nor that of a kept document of a dropped room (see {@link createRooms}).
  */
 export class OutdatedDocumentError extends Error {
   constructor() {
@@ -89,18 +153,46 @@ export class RoomsClosedError extends Error {
   }
 }
 
+/** Thrown by {@link Rooms.join} if the project was removed while it was loading. */
+export class ProjectRemovedError extends Error {
+  constructor() {
+    super('The project was removed');
+    this.name = 'ProjectRemovedError';
+  }
+}
+
+/** The document of a room that was dropped after its last user left; see {@link createRooms}. */
+interface DormantRoom {
+  readonly epoch: string;
+  /** When the project was loaded into the document, by {@link DormantRoomOptions.now}. */
+  readonly epochCreatedAt: number;
+  /** The document's complete state, as a Yjs update. */
+  readonly state: Uint8Array;
+  /**
+   * The project as the backend returned it last, which the document matches; `undefined` if the
+   * backend's state may not be in the document (a reload was cut short).
+   */
+  readonly known: ProjectDetails | undefined;
+  /** When the room was dropped, by {@link DormantRoomOptions.now}. */
+  readonly droppedAt: number;
+}
+
 interface Room {
   readonly name: string;
   readonly projectId: string;
   readonly doc: WSSharedDoc;
   /** Random ID of this room, in the document's `status` (see `StatusFields.epoch`). */
   readonly epoch: string;
+  /** When the project was loaded into a new document with this epoch. */
+  readonly epochCreatedAt: number;
   /** Resolves when the project was loaded into the document. */
   loaded: Promise<void>;
   isLoaded: boolean;
   /** Number of joins that are not released yet. */
   users: number;
   dropped: boolean;
+  /** Whether the room was dropped because its project was removed, see {@link Rooms.remove}. */
+  removed: boolean;
   writeback?: Writeback;
   /** The project as the backend returned it last. */
   known?: ProjectDetails;
@@ -115,6 +207,8 @@ interface Room {
   reloadRequested: boolean;
   /** Ends the wait before the reload's next attempt, e.g. when the room is dropped. */
   wakeReload?: () => void;
+  /** Whether a reload stopped before it brought the backend's state into the document. */
+  reloadCutShort?: boolean;
 }
 
 /**
@@ -124,23 +218,42 @@ interface Room {
  * - Nobody gets the document before it is loaded. If loading fails, the document is dropped
  *   without ever being written back, since an empty document would delete the project.
  * - Changes from clients start a writeback of the room's {@link Writeback}; the server's own
- *   changes (origin {@link SERVER_ORIGIN}) don't.
+ *   changes (origin {@link SERVER_ORIGIN}) don't. A change that adds or restores a metamodel is
+ *   written back right away, so the backend makes the project's copy, whose IDs other users need.
  * - When the last user leaves, the changes are written back. The room is dropped only once
  *   everything is written back, so a user who comes back meanwhile gets the same document. A room
  *   whose changes the backend rejected (and rejects again when the last user leaves) stays in
  *   memory until a user fixes them or the server stops.
+ * - The document of a dropped room is kept for a while (see {@link DormantRoomOptions}). The next
+ *   join opens the room from it, with the same epoch. So a client that was offline when the room
+ *   was dropped can still join with its document and send the changes it made meanwhile: they are
+ *   merged like those of any client that was offline briefly. If the backend changed the project
+ *   meanwhile, that is applied first, like a reload: the backend wins, so elements it doesn't have
+ *   (drafts never written back, deleted elements) are removed, and changes made offline to them
+ *   are lost. Only when no document is kept anymore (expired, forgotten for newer ones, too old, or
+ *   the server restarted) is the project loaded into a new room with a new epoch, and such a client
+ *   is rejected as outdated.
  *
  * The documents are y-websocket's: each room's document is in its `docs` map under the room name,
  * where `setupWSConnection` finds it. Only one server per process may use them.
  */
-export function createRooms({ backend, writeback: timings }: RoomsOptions): Rooms {
+export function createRooms({ backend, writeback: timings, dormantRooms }: RoomsOptions): Rooms {
   const definedTimings = Object.fromEntries(
     Object.entries(timings ?? {}).filter(([, value]) => value !== undefined),
   ) as Partial<WritebackTimings>;
+  const dormancy: DormantRoomOptions = {
+    ...DEFAULT_DORMANT_ROOMS,
+    ...(Object.fromEntries(
+      Object.entries(dormantRooms ?? {}).filter(([, value]) => value !== undefined),
+    ) as Partial<DormantRoomOptions>),
+  };
   const rooms = new Map<string, Room>();
+  /** The kept documents of dropped rooms, by room name, the oldest first. */
+  const dormant = new Map<string, DormantRoom>();
   let closing = false;
 
-  function open(name: string, projectId: string): Room {
+  /** Opens a room, from the kept document of its dropped room if there is one (see `join`). */
+  function open(name: string, projectId: string, kept: DormantRoom | undefined): Room {
     if (docs.has(name)) {
       throw new Error(`y-websocket already has a document for room ${name}`);
     }
@@ -148,17 +261,22 @@ export function createRooms({ backend, writeback: timings }: RoomsOptions): Room
       name,
       projectId,
       doc: getYDoc(name),
-      epoch: crypto.randomUUID(),
+      epoch: kept?.epoch ?? crypto.randomUUID(),
+      epochCreatedAt: kept?.epochCreatedAt ?? dormancy.now(),
       loaded: Promise.resolve(),
       isLoaded: false,
       users: 0,
       dropped: false,
+      removed: false,
       reloadRequested: false,
     };
     room.loaded = backend
       .getProject(projectId)
-      .then((project) => loaded(room, project))
+      .then((project) => loaded(room, project, kept))
       .catch((error: unknown) => {
+        if (kept !== undefined && error instanceof BackendError && error.status === 404) {
+          forgetDormant(name, kept); // the project is gone; if it is restored, it starts anew
+        }
         // Also if filling the document failed: the next user tries loading again.
         drop(room);
         throw error;
@@ -166,13 +284,34 @@ export function createRooms({ backend, writeback: timings }: RoomsOptions): Room
     return room;
   }
 
-  /** Fills the document with the loaded project and starts writing its changes back. */
-  function loaded(room: Room, project: ProjectDetails): void {
+  /**
+   * Fills the document with the loaded project, or with the kept document of the dropped room and
+   * the changes the backend got since, and starts writing its changes back.
+   */
+  function loaded(room: Room, project: ProjectDetails, kept: DormantRoom | undefined): void {
     if (room.dropped) {
-      throw new RoomsClosedError();
+      throw room.removed ? new ProjectRemovedError() : new RoomsClosedError();
     }
-    const skipped = fillDocument(room.doc, project);
-    room.doc.transact(() => room.doc.getMap(STATUS).set(EPOCH, room.epoch), SERVER_ORIGIN);
+    let skipped: string[];
+    if (kept === undefined) {
+      skipped = fillDocument(room.doc, project);
+    } else {
+      // The same document as before, so clients with the epoch can merge theirs into it.
+      Y.applyUpdate(room.doc, kept.state, SERVER_ORIGIN);
+      // Only if the backend changed the project meanwhile, like a reload, since the backend wins:
+      // otherwise the room is the one that was dropped, and what a live room keeps but the backend
+      // doesn't have (drafts never written back, deleted elements) stays, so changes made offline
+      // to it are kept too.
+      skipped =
+        kept.known !== undefined && isSameBackendState(kept.known, project)
+          ? []
+          : applyProject(room.doc, project);
+      forgetDormant(room.name, kept);
+    }
+    // Not set again in a kept document: every change adds to its history.
+    if (room.doc.getMap(STATUS).get(EPOCH) !== room.epoch) {
+      room.doc.transact(() => room.doc.getMap(STATUS).set(EPOCH, room.epoch), SERVER_ORIGIN);
+    }
     if (skipped.length > 0) {
       console.error(
         `Left out layout entries of ${room.name} that can't be stored: ${skipped.join(', ')}`,
@@ -187,9 +326,15 @@ export function createRooms({ backend, writeback: timings }: RoomsOptions): Room
       onFailure: (error, retryInMs) => reportFailure(room, error, retryInMs),
       onSettled: () => dropIfDone(room),
     });
+    // Yjs calls observers before it emits the change's update, so the flag belongs to that update.
+    let addsMetaModel = false;
+    onAddedMetaModel(room.doc, () => (addsMetaModel = true));
     room.doc.on('update', (_update: Uint8Array, origin: unknown) => {
+      const now = addsMetaModel;
+      addsMetaModel = false;
       if (origin !== SERVER_ORIGIN) {
-        room.writeback?.markChanged();
+        // Other users can show a new metamodel only once the backend made the project's copy.
+        room.writeback?.markChanged({ now });
       }
     });
     room.isLoaded = true;
@@ -252,7 +397,61 @@ export function createRooms({ backend, writeback: timings }: RoomsOptions): Room
       !writeback.busy &&
       !writeback.hasChanges
     ) {
+      keepDormant(room);
       drop(room);
+    }
+  }
+
+  /**
+   * Keeps the document of a room that is dropped because everything is written back. Not if the
+   * backend's IDs for the last writeback's new elements aren't in the document: the backend's state
+   * applied when the room is opened again would replace those elements, and a client's changes to
+   * them would be lost. Not either once the document is older than `maxAgeMs`.
+   */
+  function keepDormant(room: Room): void {
+    if (
+      closing ||
+      room.unconfirmed !== undefined ||
+      dormancy.ttlMs <= 0 ||
+      dormancy.maxRooms <= 0 ||
+      dormancy.now() - room.epochCreatedAt >= dormancy.maxAgeMs
+    ) {
+      return;
+    }
+    dormant.delete(room.name); // so that it is the newest
+    dormant.set(room.name, {
+      epoch: room.epoch,
+      epochCreatedAt: room.epochCreatedAt,
+      state: Y.encodeStateAsUpdate(room.doc),
+      known: room.reloadCutShort ? undefined : room.known,
+      droppedAt: dormancy.now(),
+    });
+    for (const [name, kept] of dormant) {
+      if (dormant.size <= dormancy.maxRooms && !isExpired(kept)) {
+        break; // the rest is newer
+      }
+      dormant.delete(name);
+    }
+  }
+
+  /** The kept document of a dropped room, unless it expired. */
+  function dormantRoom(name: string): DormantRoom | undefined {
+    const kept = dormant.get(name);
+    if (kept !== undefined && isExpired(kept)) {
+      dormant.delete(name);
+      return undefined;
+    }
+    return kept;
+  }
+
+  function isExpired(kept: DormantRoom): boolean {
+    return dormancy.now() - kept.droppedAt >= dormancy.ttlMs;
+  }
+
+  /** Forgets a kept document, unless a newer one was kept for the room meanwhile. */
+  function forgetDormant(name: string, kept: DormantRoom): void {
+    if (dormant.get(name) === kept) {
+      dormant.delete(name);
     }
   }
 
@@ -272,6 +471,19 @@ export function createRooms({ backend, writeback: timings }: RoomsOptions): Room
     room.doc.destroy();
   }
 
+  /** Asks the backend whether it still has the project. Only `404` counts as not having it. */
+  async function projectExists(projectId: string): Promise<boolean> {
+    try {
+      await backend.getProject(projectId);
+      return true;
+    } catch (error) {
+      if (error instanceof BackendError && error.status === 404) {
+        return false;
+      }
+      throw error;
+    }
+  }
+
   /** Reloads the room's project as long as that is requested; see {@link Rooms.reload}. */
   async function runReload(room: Room): Promise<void> {
     try {
@@ -286,6 +498,7 @@ export function createRooms({ backend, writeback: timings }: RoomsOptions): Room
       await writeback.pause();
       const project = await loadAgain(room);
       if (project === undefined) {
+        room.reloadCutShort = true; // the document may lack the backend's change
         break; // the room was dropped or nobody uses it anymore
       }
       const skipped = applyProject(room.doc, project);
@@ -355,16 +568,35 @@ export function createRooms({ backend, writeback: timings }: RoomsOptions): Room
       return room.reloading;
     },
 
+    async remove(roomName) {
+      const room = rooms.get(roomName);
+      if (room === undefined || (await projectExists(room.projectId))) {
+        return false;
+      }
+      // The room may have been dropped, or replaced by a new one, meanwhile.
+      const current = rooms.get(roomName);
+      if (current === undefined) {
+        return false;
+      }
+      current.removed = true;
+      // Disposes the writeback, so the users leaving afterwards start none.
+      drop(current);
+      return true;
+    },
+
     async join(roomName, projectId, epoch) {
       if (closing) {
         throw new RoomsClosedError();
       }
       let room = rooms.get(roomName);
-      if (epoch !== undefined && (room === undefined || room.epoch !== epoch)) {
+      // Looked up once: it could expire before a second lookup, and the epoch accepted here would
+      // then join a new document.
+      const kept = room === undefined ? dormantRoom(roomName) : undefined;
+      if (epoch !== undefined && epoch !== (room?.epoch ?? kept?.epoch)) {
         throw new OutdatedDocumentError();
       }
       if (room === undefined) {
-        room = open(roomName, projectId);
+        room = open(roomName, projectId, kept);
         rooms.set(roomName, room);
       }
       const joined = room;
@@ -383,7 +615,13 @@ export function createRooms({ backend, writeback: timings }: RoomsOptions): Room
         release();
         throw error;
       }
-      return { doc: joined.doc, release };
+      return {
+        doc: joined.doc,
+        get dropped() {
+          return joined.dropped;
+        },
+        release,
+      };
     },
 
     async closeAll(timeoutMs) {
@@ -414,8 +652,27 @@ export function createRooms({ backend, writeback: timings }: RoomsOptions): Room
         }
         drop(room);
       }
+      dormant.clear();
     },
   };
+}
+
+/**
+ * Whether two answers of the backend give the same document: applying `b` to a document filled from
+ * `a` changes nothing. Ignores what the document doesn't hold (e.g. `updatedAt`) and the order of
+ * fine-granular mappings.
+ */
+function isSameBackendState(a: ProjectDetails, b: ProjectDetails): boolean {
+  const doc = new Y.Doc();
+  try {
+    fillDocument(doc, a);
+    let changed = false;
+    doc.on('update', () => (changed = true));
+    applyProject(doc, b);
+    return !changed;
+  } finally {
+    doc.destroy();
+  }
 }
 
 /**
