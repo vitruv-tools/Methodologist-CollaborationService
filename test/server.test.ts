@@ -1171,6 +1171,74 @@ describe('reload notifications', () => {
   });
 });
 
+describe('flush requests', () => {
+  const rename = (provider: WebsocketProvider, name: string) =>
+    (provider.doc.getMap('models').get('1') as Y.Map<unknown>).set('name', name);
+
+  /** Sends a flush request to the server started by `startServerWithoutDelayedWritebacks`. */
+  const flush = async (wsServerUrl: string, projectId: string) =>
+    fetch(`${wsServerUrl.replace('ws:', 'http:')}/internal/projects/${projectId}/flush`, {
+      method: 'POST',
+      headers: { Authorization: await backendToken() },
+    });
+
+  it('write the changes back before answering 204', async () => {
+    projects.add('65', { metaModels: [{ id: 101, sourceId: 1, name: 'Car' }] });
+    const other = await startServerWithoutDelayedWritebacks();
+    try {
+      const provider = await connect('vsum:65', 'owner', new Y.Doc(), other.url);
+      rename(provider, 'Vehicle');
+      await vi.waitFor(() => expect(JSON.stringify(serverDoc('vsum:65'))).toContain('Vehicle'));
+      expect(storedName('65')).toBe('Car');
+
+      const response = await flush(other.url, '65');
+
+      expect(response.status).toBe(204);
+      expect(await response.text()).toBe('');
+      expect(storedName('65')).toBe('Vehicle');
+    } finally {
+      await other.server.close();
+    }
+  });
+
+  it('answer 409 with the reason if the backend rejects the changes', async () => {
+    projects.add('66', { metaModels: [{ id: 101, sourceId: 1, name: 'Car' }] });
+    const other = await startServerWithoutDelayedWritebacks();
+    try {
+      const provider = await connect('vsum:66', 'owner', new Y.Doc(), other.url);
+      projects.nextSyncs.push(new BackendError(400, 'status 400', 'View names must be unique'));
+      rename(provider, 'Vehicle');
+      await vi.waitFor(() => expect(JSON.stringify(serverDoc('vsum:66'))).toContain('Vehicle'));
+
+      const response = await flush(other.url, '66');
+
+      expect(response.status).toBe(409);
+      expect(await response.text()).toBe('View names must be unique');
+      expect(storedName('66')).toBe('Car');
+    } finally {
+      await other.server.close();
+    }
+  });
+
+  it('answer 204 for a project nobody has open, without loading it', async () => {
+    const loads = projects.loads.length;
+
+    const response = await notify('/internal/projects/67/flush', await backendToken());
+
+    expect(response.status).toBe(204);
+    expect(projects.loads).toHaveLength(loads);
+  });
+
+  it('are rejected like reload notifications if the token or the project ID is invalid', async () => {
+    const userToken = `Bearer ${await keycloak.signToken({ roles: ['user'] })}`;
+
+    expect((await notify('/internal/projects/67/flush')).status).toBe(401);
+    expect((await notify('/internal/projects/67/flush', userToken)).status).toBe(403);
+    expect((await notify('/internal/projects/abc/flush', await backendToken())).status).toBe(400);
+    expect((await notify('/internal/projects/67/flush', await backendToken(), 'GET')).status).toBe(405);
+  });
+});
+
 describe('close notifications', () => {
   it('close the connections of a removed project with 4410 and drop its room without writing it back', async () => {
     projects.add('60', { metaModels: [{ id: 101, sourceId: 1, name: 'Car' }] });
