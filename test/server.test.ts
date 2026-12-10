@@ -1857,9 +1857,10 @@ describe('check-access notifications (user)', () => {
 });
 
 describe.each([
-  ['project', (id: string) => `/internal/projects/${id}/check-access`, 'check-access'],
-  ['user', (id: string) => `/internal/users/${id}/check-access`, 'check-user-access'],
-])('check-access notifications (%s)', (_kind, path, notification) => {
+  ['check-access, project', (id: string) => `/internal/projects/${id}/check-access`, 'check-access'],
+  ['check-access, user', (id: string) => `/internal/users/${id}/check-access`, 'check-user-access'],
+  ['publish-status', (id: string) => `/internal/projects/${id}/publish-status`, 'publish-status'],
+])('notifications (%s)', (_kind, path, notification) => {
   it.each([
     ['without token', undefined],
     ['with an invalid token', 'Bearer not-a-token'],
@@ -1911,5 +1912,72 @@ describe.each([
       .join(' ');
     expect(logged).toContain(`Rejected a ${notification} notification`);
     expect(logged).not.toContain(token);
+  });
+});
+
+describe('publish-status notifications', () => {
+  const RUNNING = { running: true, startedBy: 'Jane Doe', latestVersion: 3 };
+  const publishOf = (doc: Y.Doc) => doc.getMap('status').get('publish');
+
+  it('show every user of the project that a publish started and ended', async () => {
+    projects.add('90', { metaModels: [{ id: 101, sourceId: 1, name: 'Car' }] });
+    const owner = await connect('vsum:90', 'owner');
+    const viewer = await connect('vsum:90', 'viewer');
+    projects.publishStatuses.set('90', RUNNING);
+
+    const response = await notify('/internal/projects/90/publish-status', await backendToken());
+
+    expect(response.status).toBe(202);
+    expect(await response.text()).toBe('Updated');
+    await arrives(viewer.doc, () => JSON.stringify(publishOf(viewer.doc)) === JSON.stringify(RUNNING));
+    await arrives(owner.doc, () => JSON.stringify(publishOf(owner.doc)) === JSON.stringify(RUNNING));
+
+    projects.publishStatuses.set('90', { running: false, startedBy: null, latestVersion: 4 });
+    await notify('/internal/projects/90/publish-status', await backendToken());
+
+    await arrives(viewer.doc, () => (publishOf(viewer.doc) as { latestVersion?: number })?.latestVersion === 4);
+  });
+
+  it('are not needed by a user who opens the project during a publish', async () => {
+    projects.add('91', { metaModels: [{ id: 101, sourceId: 1, name: 'Car' }] });
+    projects.publishStatuses.set('91', RUNNING);
+
+    const client = await connect('vsum:91', 'member');
+
+    await arrives(client.doc, () => JSON.stringify(publishOf(client.doc)) === JSON.stringify(RUNNING));
+  });
+
+  it('do nothing, without asking the backend, for a project nobody has open', async () => {
+    const loads = projects.publishStatusLoads.length;
+
+    const response = await notify('/internal/projects/92/publish-status', await backendToken());
+
+    expect(response.status).toBe(202);
+    expect(projects.publishStatusLoads).toHaveLength(loads);
+  });
+
+  it('are answered with 503 if the status could not be loaded, so the backend sends them again', async () => {
+    projects.add('93', { metaModels: [{ id: 101, sourceId: 1, name: 'Car' }] });
+    await connect('vsum:93', 'owner');
+    await vi.waitFor(() => expect(projects.publishStatusLoads).toContain('93'));
+    projects.nextPublishStatusLoads.push(new BackendError(500, 'status 500'));
+
+    const response = await notify('/internal/projects/93/publish-status', await backendToken());
+
+    expect(response.status).toBe(503);
+  });
+
+  it('close the room like a close notification if the backend no longer has the project', async () => {
+    projects.add('94', { metaModels: [{ id: 101, sourceId: 1, name: 'Car' }] });
+    const client = await connect('vsum:94', 'owner');
+    await vi.waitFor(() => expect(projects.publishStatusLoads).toContain('94'));
+    const closed = nextCloseCode(client);
+    projects.missing.add('94');
+
+    const response = await notify('/internal/projects/94/publish-status', await backendToken());
+
+    expect(response.status).toBe(202);
+    await expect(closed).resolves.toBe(4410);
+    expect(docs.has('vsum:94')).toBe(false);
   });
 });

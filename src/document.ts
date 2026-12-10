@@ -64,6 +64,8 @@ export const LAYOUT_REACTIONS = 'reactions' satisfies keyof LayoutFields;
 export const WRITEBACK_ERROR = 'writebackError' satisfies keyof StatusFields;
 /** Field of {@link STATUS} that identifies the room the document belongs to. See {@link StatusFields}. */
 export const EPOCH = 'epoch' satisfies keyof StatusFields;
+/** Field of {@link STATUS} that tells whether a publish is running. See {@link StatusFields}. */
+export const PUBLISH = 'publish' satisfies keyof StatusFields;
 
 /** URL parameter in which a client sends the {@link EPOCH} of its document when it connects. */
 export const EPOCH_PARAM = 'epoch';
@@ -234,4 +236,21 @@ export interface StatusFields {
    * deleted since, because it can't be merged into a new document.
    */
   epoch: string;
+  /**
+   * Whether someone is publishing a new version of the project, and the latest published version,
+   * as the backend reported it last. The server loads it when the room opens and whenever the
+   * backend announces that a publish started or ended. Missing until it was loaded the first time;
+   * a room opened again from a kept document shows the status kept with it until then, except a
+   * running publish, which may be over meanwhile.
+   */
+  publish: PublishStatus;
+}
+
+/** Whether a publish of a project is running, as the backend reports it. */
+export interface PublishStatus {
+  running: boolean;
+  /** First and last name of the user who started the running publish; `null` if none runs. */
+  startedBy: string | null;
+  /** Number of the latest published version; `null` if the project has none yet. */
+  latestVersion: number | null;
 }

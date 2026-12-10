@@ -14,12 +14,14 @@ import {
   LAYOUT_META_MODELS,
   LAYOUT_REACTIONS,
   MODELS,
+  PUBLISH,
   RELATIONS,
   STATUS,
   VIEWS,
   WRITEBACK_ERROR,
   type CopyFields,
   type ModelFields,
+  type PublishStatus,
   type RelationFields,
   type SoftDeletable,
   type ViewFields,
@@ -649,6 +651,20 @@ function isLiveModel(model: unknown): boolean {
     field<ModelFields>(model, 'softDeleted') !== true &&
     field<ModelFields>(model, 'permanentlyDeleted') !== true
   );
+}
+
+/** Shows a project's publish status in `status`, unless it is shown already. */
+export function setPublishStatus(doc: Doc, publish: PublishStatus): void {
+  const status = doc.getMap(STATUS);
+  const shown = status.get(PUBLISH) as Partial<PublishStatus> | undefined;
+  if (
+    shown?.running !== publish.running ||
+    shown.startedBy !== publish.startedBy ||
+    shown.latestVersion !== publish.latestVersion
+  ) {
+    const { running, startedBy, latestVersion } = publish;
+    doc.transact(() => status.set(PUBLISH, { running, startedBy, latestVersion }), SERVER_ORIGIN);
+  }
 }
 
 /** Reports why the last writeback failed in `status`, or that it succeeded (`null`). */

@@ -1445,3 +1445,154 @@ describe('removing', () => {
     bob.release();
   });
 });
+
+describe('the publish status', () => {
+  const RUNNING = { running: true, startedBy: 'Jane Doe', latestVersion: 3 };
+  const publishOf = (doc: Doc) => doc.getMap('status').get('publish');
+
+  it('is loaded when the room opens, so users who join during a publish see it', async () => {
+    backend.publishStatuses.set('1', RUNNING);
+
+    const { doc } = await rooms.join('vsum:1', '1');
+
+    await vi.waitFor(() => expect(publishOf(doc)).toEqual(RUNNING));
+    expect(backend.publishStatusLoads).toEqual(['1']);
+  });
+
+  it("doesn't keep the room from opening, and is tried again if the backend failed", async () => {
+    backend.publishStatuses.set('1', RUNNING);
+    backend.nextPublishStatusLoads.push(new BackendError(500, 'status 500'));
+
+    const { doc } = await rooms.join('vsum:1', '1');
+
+    expect(doc.getMap('models').size).toBe(2);
+    await vi.waitFor(() => expect(publishOf(doc)).toEqual(RUNNING));
+    expect(logged).toHaveBeenCalledWith(
+      'Loading the publish status of vsum:1 failed, trying again in 10 ms: status 500',
+    );
+    expect(backend.publishStatusLoads).toEqual(['1', '1']);
+  });
+
+  it("isn't tried again after an answer that would come again", async () => {
+    backend.nextPublishStatusLoads.push(new BackendError(404, 'status 404'));
+
+    const { doc } = await rooms.join('vsum:1', '1');
+
+    await vi.waitFor(() =>
+      expect(logged).toHaveBeenCalledWith('Loading the publish status of vsum:1 failed: status 404'),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(backend.publishStatusLoads).toEqual(['1']);
+    expect(publishOf(doc)).toBeUndefined();
+  });
+
+  it('is no longer tried again once the room is dropped', async () => {
+    for (let i = 0; i < 20; i += 1) {
+      backend.nextPublishStatusLoads.push(new BackendError(503, 'status 503'));
+    }
+    const room = await rooms.join('vsum:1', '1');
+    await vi.waitFor(() => expect(backend.publishStatusLoads.length).toBeGreaterThanOrEqual(2));
+
+    room.release();
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+    const loads = backend.publishStatusLoads.length;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+
+    expect(backend.publishStatusLoads).toHaveLength(loads);
+  });
+
+  it("isn't shown as running in a room opened again from a kept document until it is loaded", async () => {
+    backend.publishStatuses.set('1', RUNNING);
+    const first = await rooms.join('vsum:1', '1');
+    await vi.waitFor(() => expect(publishOf(first.doc)).toEqual(RUNNING));
+    first.release();
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+    const finished = { running: false, startedBy: null, latestVersion: 4 };
+    backend.publishStatuses.set('1', finished);
+    const loading = gate();
+    backend.nextPublishStatusLoads.push(loading.interruption);
+
+    const second = await rooms.join('vsum:1', '1');
+
+    expect(second.doc.getMap('status').get('epoch')).toBe(first.doc.getMap('status').get('epoch'));
+    expect(publishOf(second.doc)).toBeUndefined();
+    loading.open();
+    await vi.waitFor(() => expect(publishOf(second.doc)).toEqual(finished));
+  });
+
+  it('is loaded again when asked, without starting a writeback', async () => {
+    const { doc } = await rooms.join('vsum:1', '1');
+    await vi.waitFor(() => expect(backend.publishStatusLoads).toHaveLength(1));
+    backend.publishStatuses.set('1', RUNNING);
+
+    await rooms.refreshPublishStatus('vsum:1');
+
+    expect(publishOf(doc)).toEqual(RUNNING);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(backend.requests).toEqual([]);
+  });
+
+  it("isn't loaded for a project nobody has open", async () => {
+    await rooms.refreshPublishStatus('vsum:9');
+
+    expect(backend.publishStatusLoads).toEqual([]);
+  });
+
+  it('is loaded after the room, if asked while the room is still loading', async () => {
+    const loading = gate();
+    backend.nextLoads.push(loading.interruption);
+    backend.publishStatuses.set('1', RUNNING);
+    const join = rooms.join('vsum:1', '1');
+    let refreshed = false;
+    const refresh = rooms.refreshPublishStatus('vsum:1').then(() => (refreshed = true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(refreshed).toBe(false);
+
+    loading.open();
+    const { doc } = await join;
+    await refresh;
+
+    expect(publishOf(doc)).toEqual(RUNNING);
+  });
+
+  it("isn't loaded for a room whose project could not be loaded", async () => {
+    const loading = gate();
+    backend.nextLoads.push(loading.interruption);
+    const join = rooms.join('vsum:1', '1');
+    const refresh = rooms.refreshPublishStatus('vsum:1');
+    backend.missing.add('1');
+
+    loading.open();
+
+    await expect(join).rejects.toBeInstanceOf(BackendError);
+    await refresh;
+    expect(backend.publishStatusLoads).toEqual([]);
+  });
+
+  it('keeps the newer status when the answer to an earlier load arrives later', async () => {
+    const { doc } = await rooms.join('vsum:1', '1');
+    await vi.waitFor(() => expect(backend.publishStatusLoads).toHaveLength(1));
+    backend.publishStatuses.set('1', RUNNING);
+    const slow = gate();
+    backend.nextPublishStatusLoads.push(slow.interruption);
+    const earlier = rooms.refreshPublishStatus('vsum:1');
+    // Asked after awaiting the room, so it must have read RUNNING before the publish ends.
+    await vi.waitFor(() => expect(backend.publishStatusLoads).toHaveLength(2));
+    const finished = { running: false, startedBy: null, latestVersion: 4 };
+    backend.publishStatuses.set('1', finished);
+
+    await rooms.refreshPublishStatus('vsum:1');
+    slow.open();
+    await earlier;
+
+    expect(publishOf(doc)).toEqual(finished);
+  });
+
+  it('fails if it could not be loaded', async () => {
+    await rooms.join('vsum:1', '1');
+    await vi.waitFor(() => expect(backend.publishStatusLoads).toHaveLength(1));
+    backend.nextPublishStatusLoads.push(new BackendError(503, 'status 503'));
+
+    await expect(rooms.refreshPublishStatus('vsum:1')).rejects.toBeInstanceOf(BackendError);
+  });
+});
