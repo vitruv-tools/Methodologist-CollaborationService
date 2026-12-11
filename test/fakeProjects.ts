@@ -7,6 +7,7 @@ import {
   type RelationDetails,
   type SyncChanges,
 } from '../src/backend.js';
+import type { PublishStatus } from '../src/document.js';
 
 interface StoredModel {
   id: number;
@@ -56,6 +57,9 @@ export type Interruption =
   /** Waits until `gate` resolves (see {@link gate}), then handles the call normally. */
   | { gate: Promise<void> };
 
+/** The publish status of a project nobody ever published. */
+export const NO_PUBLISH: PublishStatus = { running: false, startedBy: null, latestVersion: null };
+
 /**
  * An in-memory backend for the collaboration server. It handles `sync-changes` like the real
  * backend does in the cases the tests use: relations are matched by their pair of metamodels,
@@ -64,7 +68,8 @@ export type Interruption =
  * if the request lists it in `permanentlyDeletedMetaModelIds`. A relation a request leaves out is
  * kept as removed if the request lists it in `removedMetaModelRelationRequests`; everything else a
  * request doesn't contain is deleted. Every change it makes is listed in {@link changes}, so a request that changes nothing
- * leaves it empty. It also lists the members of a project, see {@link membersOf}.
+ * leaves it empty. It also lists the members of a project, see {@link membersOf}, and answers its
+ * publish status, see {@link publishStatuses}.
  */
 export class FakeProjects implements BackendClient {
   readonly projects = new Map<string, StoredProject>();
@@ -86,6 +91,12 @@ export class FakeProjects implements BackendClient {
   readonly nextMemberLoads: Interruption[] = [];
   /** Members of the projects, by user ID; see {@link membersOf}. */
   private readonly members = new Map<string, Map<string, Role>>();
+  /** Publish status of each project; one that isn't here has no publish running and no version. */
+  readonly publishStatuses = new Map<string, PublishStatus>();
+  /** IDs of the projects whose publish status was loaded, in order. */
+  readonly publishStatusLoads: string[] = [];
+  /** Interruptions of the next loads of a publish status, in order. */
+  readonly nextPublishStatusLoads: Interruption[] = [];
   private nextId = 1000;
   /**
    * Reaction files generated for low-code mappings, by relation pair, elements and template: the
@@ -165,6 +176,18 @@ export class FakeProjects implements BackendClient {
       throw new BackendError(404, 'The backend answered GET with status 404');
     }
     return members;
+  }
+
+  async getPublishStatus(projectId: string): Promise<PublishStatus> {
+    this.publishStatusLoads.push(projectId);
+    // Read before the interruption, like the backend answers with the state when it was asked.
+    const status = this.publishStatuses.get(projectId) ?? NO_PUBLISH;
+    const missing = this.missing.has(projectId);
+    await this.interrupt(this.nextPublishStatusLoads);
+    if (missing) {
+      throw new BackendError(404, 'The backend answered GET with status 404');
+    }
+    return { ...status };
   }
 
   async syncChanges(projectId: string, changes: SyncChanges): Promise<void> {

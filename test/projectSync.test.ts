@@ -8,6 +8,7 @@ import {
   fillDocument,
   onAddedMetaModel,
   SERVER_ORIGIN,
+  setPublishStatus,
   setWritebackError,
   toSyncChanges,
 } from '../src/projectSync.js';
@@ -1435,5 +1436,48 @@ describe('reloading a project', () => {
     await backend.syncChanges('12', toSyncChanges(doc, project).changes);
 
     expect(backend.changes).toEqual([]);
+  });
+});
+
+describe('the publish status', () => {
+  const RUNNING = { running: true, startedBy: 'Jane Doe', latestVersion: 3 };
+
+  it('is shown with the server origin, and only when it changes', () => {
+    const origins: unknown[] = [];
+    doc.on('update', (_update: Uint8Array, origin: unknown) => origins.push(origin));
+
+    setPublishStatus(doc, RUNNING);
+    setPublishStatus(doc, { ...RUNNING });
+    setPublishStatus(doc, { running: false, startedBy: null, latestVersion: 4 });
+
+    expect(origins).toEqual([SERVER_ORIGIN, SERVER_ORIGIN]);
+    expect(doc.getMap('status').get('publish')).toEqual({ running: false, startedBy: null, latestVersion: 4 });
+  });
+
+  it.each([
+    // Jane's publish failed, and John started one before the status was loaded again.
+    ['who publishes', { running: true, startedBy: 'John Roe', latestVersion: 3 }],
+    // A publish started and ended before the status was loaded again.
+    ['the latest version', { running: true, startedBy: 'Jane Doe', latestVersion: 4 }],
+  ])('is shown again when only %s changed', (_case, status) => {
+    setPublishStatus(doc, RUNNING);
+
+    setPublishStatus(doc, status);
+
+    expect(doc.getMap('status').get('publish')).toEqual(status);
+  });
+
+  it('is never written back', () => {
+    setPublishStatus(doc, RUNNING);
+
+    expect(JSON.stringify(toSyncChanges(doc, project).changes)).not.toContain('Jane Doe');
+  });
+
+  it('is kept when the project is reloaded', async () => {
+    setPublishStatus(doc, RUNNING);
+
+    applyProject(doc, await backend.getProject('12'));
+
+    expect(doc.getMap('status').get('publish')).toEqual(RUNNING);
   });
 });

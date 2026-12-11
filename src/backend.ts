@@ -1,4 +1,5 @@
 import { isRole, type Role } from './access.js';
+import type { PublishStatus } from './document.js';
 import { describeError } from './errors.js';
 import type { ServiceToken } from './serviceToken.js';
 
@@ -149,6 +150,14 @@ export interface BackendClient {
    * @throws ServiceTokenError if no token can be got from Keycloak
    */
   getMembers(projectId: string): Promise<Map<string, Role>>;
+  /**
+   * Loads whether a publish of a project is running, who started it and the latest version.
+   *
+   * @throws BackendError if the backend fails, answers with an error (`404` if the project doesn't
+   *     exist or is in the trash) or answers with an invalid status
+   * @throws ServiceTokenError if no token can be got from Keycloak
+   */
+  getPublishStatus(projectId: string): Promise<PublishStatus>;
 }
 
 export interface BackendClientOptions {
@@ -214,6 +223,20 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
         members.set(String(userId), role);
       }
       return members;
+    },
+    async getPublishStatus(projectId) {
+      const body = await send('GET', `${projectPath(projectId)}/publish-status`);
+      const status = (body as { data?: unknown } | undefined)?.data;
+      const { running, startedBy = null, latestVersion = null } = (status ?? {}) as Record<string, unknown>;
+      const isVersion = (value: unknown) => Number.isSafeInteger(value) && (value as number) >= 0;
+      if (
+        typeof running !== 'boolean' ||
+        (startedBy !== null && typeof startedBy !== 'string') ||
+        (latestVersion !== null && !isVersion(latestVersion))
+      ) {
+        throw new BackendError(200, `The backend answered with an invalid publish status of project ${projectId}`);
+      }
+      return { running, startedBy, latestVersion: latestVersion as number | null };
     },
   };
 }

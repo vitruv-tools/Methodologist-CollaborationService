@@ -293,3 +293,50 @@ describe('failures', () => {
     }
   });
 });
+
+describe('publish status', () => {
+  const STATUS = { running: true, startedBy: 'Jane Doe', latestVersion: 3 };
+
+  it('is loaded with the service token', async () => {
+    answer = () => ({ status: 200, body: { data: STATUS, message: null } });
+
+    expect(await client.getPublishStatus('7')).toEqual(STATUS);
+    expect(backend.requests).toMatchObject([
+      { method: 'GET', path: '/api/internal/v1/vsums/7/publish-status', authorization: 'Bearer token-1' },
+    ]);
+  });
+
+  it.each([
+    ['nulls', { running: false, startedBy: null, latestVersion: null }],
+    ['missing fields', { running: false }],
+  ])('accepts a status without publish and version (%s)', async (_case, data) => {
+    answer = () => ({ status: 200, body: { data, message: null } });
+
+    expect(await client.getPublishStatus('7')).toEqual({ running: false, startedBy: null, latestVersion: null });
+  });
+
+  it.each([
+    ['no status', null],
+    ['no running', { startedBy: null, latestVersion: 1 }],
+    ['running as text', { running: 'true', startedBy: null, latestVersion: 1 }],
+    ['startedBy as number', { running: true, startedBy: 5, latestVersion: 1 }],
+    ['latestVersion as text', { running: false, startedBy: null, latestVersion: '3' }],
+    ['negative latestVersion', { running: false, startedBy: null, latestVersion: -1 }],
+    ['fractional latestVersion', { running: false, startedBy: null, latestVersion: 1.5 }],
+  ])('rejects an answer with %s', async (_case, data) => {
+    answer = () => ({ status: 200, body: { data, message: null } });
+
+    const error = await failure(client.getPublishStatus('7'));
+
+    expect(error).toBeInstanceOf(BackendError);
+    expect((error as BackendError).status).toBe(200);
+  });
+
+  it('passes 404 on', async () => {
+    answer = () => ({ status: 404 });
+
+    const error = await failure(client.getPublishStatus('7'));
+
+    expect((error as BackendError).status).toBe(404);
+  });
+});
