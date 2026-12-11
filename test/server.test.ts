@@ -1945,6 +1945,7 @@ describe('publish-status notifications', () => {
     const client = await connect('vsum:91', 'member');
 
     await arrives(client.doc, () => JSON.stringify(publishOf(client.doc)) === JSON.stringify(RUNNING));
+    expect(publishOf(client.doc)).toEqual(RUNNING);
   });
 
   it('do nothing, without asking the backend, for a project nobody has open', async () => {

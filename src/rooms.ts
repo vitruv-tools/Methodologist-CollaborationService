@@ -367,34 +367,43 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
    * growing delay, as long as the room exists and no later load (after a notification) showed one:
    * otherwise users would see no status, or that of the kept document, until the next publish.
    */
-  async function loadPublishStatusOnOpen(room: Room): Promise<void> {
-    const { minRetryDelayMs, maxRetryDelayMs } = { ...DEFAULT_WRITEBACK_TIMINGS, ...definedTimings };
-    for (let failures = 0; !room.dropped && room.publishShown === 0; failures += 1) {
-      try {
-        await loadPublishStatus(room);
-        return;
-      } catch (error) {
-        if (room.dropped) {
-          return;
-        }
-        if (!isRetryable(error)) {
-          console.error(`Loading the publish status of ${room.name} failed: ${describeError(error)}`);
-          return;
-        }
-        const delay = Math.min(minRetryDelayMs * 2 ** failures, maxRetryDelayMs);
-        console.error(
-          `Loading the publish status of ${room.name} failed, trying again in ${delay} ms: ${describeError(error)}`,
-        );
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(resolve, delay);
-          room.wakePublishStatus = () => {
-            clearTimeout(timer);
-            resolve();
-          };
-        });
-        room.wakePublishStatus = undefined;
-      }
+  async function loadPublishStatusOnOpen(room: Room, failures = 0): Promise<void> {
+    if (room.dropped || room.publishShown !== 0) {
+      return;
     }
+    try {
+      await loadPublishStatus(room);
+    } catch (error) {
+      if (room.dropped) {
+        return;
+      }
+      if (!isRetryable(error)) {
+        console.error(`Loading the publish status of ${room.name} failed: ${describeError(error)}`);
+        return;
+      }
+      const { minRetryDelayMs, maxRetryDelayMs } = { ...DEFAULT_WRITEBACK_TIMINGS, ...definedTimings };
+      const delay = Math.min(minRetryDelayMs * 2 ** failures, maxRetryDelayMs);
+      console.error(
+        `Loading the publish status of ${room.name} failed, trying again in ${delay} ms: ${describeError(error)}`,
+      );
+      await waitForPublishStatusRetry(room, delay);
+      await loadPublishStatusOnOpen(room, failures + 1);
+    }
+  }
+
+  /** Waits before the next load; a publish-status notification ends the wait early. */
+  function waitForPublishStatusRetry(room: Room, delay: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        room.wakePublishStatus = undefined;
+        resolve();
+      }, delay);
+      room.wakePublishStatus = () => {
+        clearTimeout(timer);
+        room.wakePublishStatus = undefined;
+        resolve();
+      };
+    });
   }
 
   /**
