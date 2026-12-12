@@ -1,6 +1,6 @@
 import { docs, getYDoc, type WSSharedDoc } from 'y-websocket/bin/utils';
 import { BackendError, type BackendClient, type ProjectDetails } from './backend.js';
-import { EPOCH, STATUS } from './document.js';
+import { EPOCH, PUBLISH, STATUS } from './document.js';
 import { describeError } from './errors.js';
 import {
   applyBackendState,
@@ -9,6 +9,7 @@ import {
   fillDocument,
   onAddedMetaModel,
   SERVER_ORIGIN,
+  setPublishStatus,
   setWritebackError,
   toSyncChanges,
   type SentState,
@@ -144,6 +145,15 @@ export interface Rooms {
    * @throws BackendError or ServiceTokenError if the backend could not be asked; the room is kept
    */
   remove(roomName: string): Promise<boolean>;
+  /**
+   * Loads the project's publish status from the backend into the room's document
+   * (`status.publish`), e.g. after the backend announced that a publish started or ended. Waits
+   * for a room that is still loading. Does nothing, without asking the backend, if the project has
+   * no room or its room could not be loaded: a room loads the status when it opens.
+   *
+   * @throws BackendError or ServiceTokenError if the status could not be loaded
+   */
+  refreshPublishStatus(roomName: string): Promise<void>;
 }
 
 /**
@@ -223,6 +233,12 @@ interface Room {
   reloadCutShort?: boolean;
   /** Why the changes could not be written back, until they are, or a reload discards them. */
   writebackFailure?: string;
+  /** Number of loads of the publish status started, see {@link loadPublishStatus}. */
+  publishLoads: number;
+  /** Number of the load whose publish status the document shows. */
+  publishShown: number;
+  /** Ends the wait before the next attempt to load the publish status, e.g. when the room is dropped. */
+  wakePublishStatus?: () => void;
 }
 
 /**
@@ -283,6 +299,8 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       dropped: false,
       removed: false,
       reloadRequested: false,
+      publishLoads: 0,
+      publishShown: 0,
     };
     room.loaded = backend
       .getProject(projectId)
@@ -355,7 +373,67 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       }
     });
     room.isLoaded = true;
+    // Users who open the project while a publish runs see it. Not awaited: the project can be
+    // edited without it.
+    void loadPublishStatusOnOpen(room);
     dropIfDone(room);
+  }
+
+  /**
+   * Loads the publish status when a room opens. While the backend fails, it is tried again with a
+   * growing delay, as long as the room exists and no later load (after a notification) showed one:
+   * otherwise users would see no status, or that of the kept document, until the next publish.
+   */
+  async function loadPublishStatusOnOpen(room: Room, failures = 0): Promise<void> {
+    if (room.dropped || room.publishShown !== 0) {
+      return;
+    }
+    try {
+      await loadPublishStatus(room);
+    } catch (error) {
+      if (room.dropped) {
+        return;
+      }
+      if (!isRetryable(error)) {
+        console.error(`Loading the publish status of ${room.name} failed: ${describeError(error)}`);
+        return;
+      }
+      const { minRetryDelayMs, maxRetryDelayMs } = { ...DEFAULT_WRITEBACK_TIMINGS, ...definedTimings };
+      const delay = Math.min(minRetryDelayMs * 2 ** failures, maxRetryDelayMs);
+      console.error(
+        `Loading the publish status of ${room.name} failed, trying again in ${delay} ms: ${describeError(error)}`,
+      );
+      await waitForPublishStatusRetry(room, delay);
+      await loadPublishStatusOnOpen(room, failures + 1);
+    }
+  }
+
+  /** Waits before the next load; a publish-status notification ends the wait early. */
+  function waitForPublishStatusRetry(room: Room, delay: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        room.wakePublishStatus = undefined;
+        resolve();
+      }, delay);
+      room.wakePublishStatus = () => {
+        clearTimeout(timer);
+        room.wakePublishStatus = undefined;
+        resolve();
+      };
+    });
+  }
+
+  /**
+   * Loads the project's publish status into the room's document. Of loads that overlap, the answer
+   * to the one started last wins: an earlier one may be answered later, with an older status.
+   */
+  async function loadPublishStatus(room: Room): Promise<void> {
+    const load = ++room.publishLoads;
+    const status = await backend.getPublishStatus(room.projectId);
+    if (!room.dropped && load > room.publishShown) {
+      room.publishShown = load;
+      setPublishStatus(room.doc, status);
+    }
   }
 
   /** Writes the current state back, then brings the backend's IDs into the document. */
@@ -436,6 +514,12 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
     ) {
       return;
     }
+    // A publish running now may be over when the room opens again. Then the room loads the status
+    // anew, and until it has, nobody should see the publish as running.
+    const status = room.doc.getMap(STATUS);
+    if ((status.get(PUBLISH) as { running?: unknown } | undefined)?.running === true) {
+      room.doc.transact(() => status.delete(PUBLISH), SERVER_ORIGIN);
+    }
     dormant.delete(room.name); // so that it is the newest
     dormant.set(room.name, {
       epoch: room.epoch,
@@ -479,6 +563,7 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
     }
     room.dropped = true;
     room.wakeReload?.();
+    room.wakePublishStatus?.();
     room.writeback?.dispose();
     if (rooms.get(room.name) === room) {
       rooms.delete(room.name);
@@ -596,6 +681,21 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       await room.writeback?.flush({ force: true });
       // Not hasChanges: a change made right after the write doesn't mean it failed.
       return room.writebackFailure;
+    },
+
+    async refreshPublishStatus(roomName) {
+      const room = rooms.get(roomName);
+      if (room === undefined) {
+        return;
+      }
+      try {
+        await room.loaded;
+      } catch {
+        return; // nothing to show it in; the next room loads it when it opens
+      }
+      if (!room.dropped) {
+        await loadPublishStatus(room);
+      }
     },
 
     async remove(roomName) {

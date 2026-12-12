@@ -169,6 +169,13 @@ interface PendingJoin {
  *   with `4410`. The server decides from the backend's current state only, so a late or repeated
  *   notification is harmless. It answers `202`, and `503` if the members could not be loaded, so
  *   the backend sends the notification again.
+ * - `POST /internal/projects/{id}/publish-status`, called the same way after a publish of the
+ *   project started or ended, loads the project's publish status
+ *   (`GET /api/internal/v1/vsums/{id}/publish-status`) into the document's `status.publish`, which
+ *   every user of the room sees. A room also loads it when it opens. It answers `202`, also if the
+ *   project has no room (then without asking the backend), and `503` if the status could not be
+ *   loaded, so the backend sends the notification again. If the backend no longer has the project,
+ *   the room is closed like for a close notification.
  * - Before the server closes a connection itself (`4403`, `4410`, `4412`), it drops every further
  *   message of it, also those that arrive while the connection is closing. If the client doesn't
  *   complete the close within `revokedCloseTimeoutMs`, the connection is terminated.
@@ -205,6 +212,7 @@ export function createCollaborationServer(options: CollaborationServerOptions): 
       flush: notifyFlush,
       close: notifyClose,
       'check-access': notifyCheckAccess,
+      'publish-status': notifyPublishStatus,
       'check-user-access': notifyCheckUserAccess,
     });
   });
@@ -229,6 +237,29 @@ export function createCollaborationServer(options: CollaborationServerOptions): 
     const error = await rooms.flush(await checkNotification(projectId, authorization));
     if (error !== undefined) {
       throw new WritebackFailedError(error);
+    }
+  }
+
+  /**
+   * Handles the backend's notification that a publish of a project started or ended.
+   *
+   * @throws TokenError if the token isn't the backend's, AccessError (`400`) if the ID is invalid
+   *     and (`503`) if the publish status could not be loaded
+   */
+  async function notifyPublishStatus(
+    projectId: string,
+    authorization: string | undefined,
+  ): Promise<void> {
+    const roomName = await checkNotification(projectId, authorization);
+    try {
+      await rooms.refreshPublishStatus(roomName);
+    } catch (error) {
+      if (error instanceof BackendError && error.status === 404) {
+        // The project is in the trash or deleted, and its close notification may have been lost.
+        await closeRemovedProject(roomName);
+        return;
+      }
+      throw new AccessError(503, `The publish status could not be loaded: ${describeError(error)}`);
     }
   }
 
@@ -706,7 +737,7 @@ class WritebackFailedError extends Error {
 }
 
 /** The backend's notifications about a project, by the last segment of their path. */
-type ProjectNotification = 'reload' | 'flush' | 'close' | 'check-access';
+type ProjectNotification = 'reload' | 'flush' | 'close' | 'check-access' | 'publish-status';
 
 /** The backend's notifications: those about a project, and the one about a user. */
 type Notification = ProjectNotification | 'check-user-access';
@@ -718,9 +749,11 @@ const ANSWERS: Record<Notification, [status: number, text: string]> = {
   close: [202, 'Closed'],
   'check-access': [202, 'Checked'],
   'check-user-access': [202, 'Checked'],
+  'publish-status': [202, 'Updated'],
 };
 
-const PROJECT_NOTIFICATION = /^\/internal\/projects\/([^/]+)\/(reload|flush|close|check-access)$/;
+const PROJECT_NOTIFICATION =
+  /^\/internal\/projects\/([^/]+)\/(reload|flush|close|check-access|publish-status)$/;
 const USER_NOTIFICATION = /^\/internal\/users\/([^/]+)\/check-access$/;
 
 /** Returns the notification a path names and the project or user ID in it, if it names one. */
