@@ -112,6 +112,18 @@ export interface Rooms {
    */
   reload(roomName: string): Promise<void>;
   /**
+   * Writes the room's changes back now instead of after the delay, e.g. before the backend
+   * publishes the project, and resolves when that finished. Waits for a running reload first: the
+   * backend wins then anyway. Also writes changes the backend rejected before, as it may accept
+   * them now. Nothing is written if the project has no room or it is still loading, since then the
+   * backend has everything.
+   *
+   * Resolves with why writing back failed, e.g. the backend's message, if it did, and with
+   * `undefined` otherwise. Users see the same reason in `status.writebackError`, after a sentence
+   * saying that the changes could not be saved. Never rejects.
+   */
+  flush(roomName: string): Promise<string | undefined>;
+  /**
    * Drops the room of a project that was moved to the trash or deleted, without writing it back:
    * the backend has no project to write it to anymore, so changes that weren't written back are
    * lost. A running reload stops, and users whose join is still loading the project are rejected
@@ -219,6 +231,8 @@ interface Room {
   wakeReload?: () => void;
   /** Whether a reload stopped before it brought the backend's state into the document. */
   reloadCutShort?: boolean;
+  /** Why the changes could not be written back, until they are, or a reload discards them. */
+  writebackFailure?: string;
   /** Number of loads of the publish status started, see {@link loadPublishStatus}. */
   publishLoads: number;
   /** Number of the load whose publish status the document shows. */
@@ -340,7 +354,10 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       ...timings,
       write: () => write(room),
       isRetryable,
-      onSuccess: () => setWritebackError(room.doc, null),
+      onSuccess: () => {
+        room.writebackFailure = undefined;
+        setWritebackError(room.doc, null);
+      },
       onFailure: (error, retryInMs) => reportFailure(room, error, retryInMs),
       onSettled: () => dropIfDone(room),
     });
@@ -448,11 +465,12 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
     const retrying = retryInMs === undefined ? '' : `, trying again in ${retryInMs} ms`;
     const detail = error instanceof BackendError && error.detail ? ` (${error.detail})` : '';
     console.error(`Writing back ${room.name} failed${retrying}: ${describeError(error)}${detail}`);
+    room.writebackFailure = reasonForUsers(error);
     setWritebackError(
       room.doc,
       retryInMs === undefined
-        ? `The changes could not be saved: ${reasonForUsers(error)}`
-        : `The changes could not be saved yet and are tried again: ${reasonForUsers(error)}`,
+        ? `The changes could not be saved: ${room.writebackFailure}`
+        : `The changes could not be saved yet and are tried again: ${room.writebackFailure}`,
     );
   }
 
@@ -599,6 +617,7 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
     if (!room.dropped) {
       // The document has the backend's state now, or nobody uses it and it is dropped next.
       writeback.resume({ discardChanges: true });
+      room.writebackFailure = undefined;
       dropIfDone(room);
     }
   }
@@ -651,6 +670,17 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       room.reloadRequested = true;
       room.reloading ??= runReload(room);
       return room.reloading;
+    },
+
+    async flush(roomName) {
+      const room = rooms.get(roomName);
+      if (room === undefined) {
+        return undefined;
+      }
+      await room.reloading;
+      await room.writeback?.flush({ force: true });
+      // Not hasChanges: a change made right after the write doesn't mean it failed.
+      return room.writebackFailure;
     },
 
     async refreshPublishStatus(roomName) {

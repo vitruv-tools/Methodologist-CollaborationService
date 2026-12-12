@@ -147,6 +147,10 @@ interface PendingJoin {
  * - `POST /internal/projects/{id}/reload`, called by the backend with its service account's token,
  *   reloads the project's room after the backend changed the project outside the document. It
  *   answers `202` once the reload started, also if the project has no room.
+ * - `POST /internal/projects/{id}/flush`, called the same way before the backend publishes the
+ *   project, writes the room's changes back right away. It answers `204` once they are written,
+ *   also if the project has no room, and `409` with the reason (e.g. the backend's message) if that
+ *   failed.
  * - `POST /internal/projects/{id}/close`, called the same way after the project was moved to the
  *   trash or deleted, drops the project's room without writing it back and closes its connections
  *   with code `4410`, once the backend confirmed that it no longer has the project. It answers
@@ -205,6 +209,7 @@ export function createCollaborationServer(options: CollaborationServerOptions): 
   const httpServer = createServer((request, response) => {
     handleHttpRequest(request, response, {
       reload: notifyReload,
+      flush: notifyFlush,
       close: notifyClose,
       'check-access': notifyCheckAccess,
       'publish-status': notifyPublishStatus,
@@ -219,6 +224,20 @@ export function createCollaborationServer(options: CollaborationServerOptions): 
    */
   async function notifyReload(projectId: string, authorization: string | undefined): Promise<void> {
     void rooms.reload(await checkNotification(projectId, authorization));
+  }
+
+  /**
+   * Handles the backend's request to write a project's changes back now, e.g. before it publishes
+   * the project.
+   *
+   * @throws TokenError if the token isn't the backend's, AccessError (`400`) if the ID is invalid,
+   *     WritebackFailedError (`409`) if writing back failed
+   */
+  async function notifyFlush(projectId: string, authorization: string | undefined): Promise<void> {
+    const error = await rooms.flush(await checkNotification(projectId, authorization));
+    if (error !== undefined) {
+      throw new WritebackFailedError(error);
+    }
   }
 
   /**
@@ -712,22 +731,29 @@ function reject(socket: Duplex, error: unknown): void {
   );
 }
 
+/** Writing a project back failed when the backend asked for it; the message is the reason. */
+class WritebackFailedError extends Error {
+  readonly status = 409;
+}
+
 /** The backend's notifications about a project, by the last segment of their path. */
-type ProjectNotification = 'reload' | 'close' | 'check-access' | 'publish-status';
+type ProjectNotification = 'reload' | 'flush' | 'close' | 'check-access' | 'publish-status';
 
 /** The backend's notifications: those about a project, and the one about a user. */
 type Notification = ProjectNotification | 'check-user-access';
 
-/** The text of the `202` answer to each notification. */
-const ACCEPTED: Record<Notification, string> = {
-  reload: 'Reloading',
-  close: 'Closed',
-  'check-access': 'Checked',
-  'check-user-access': 'Checked',
-  'publish-status': 'Updated',
+/** The status and text of the answer to each notification that was handled. */
+const ANSWERS: Record<Notification, [status: number, text: string]> = {
+  reload: [202, 'Reloading'],
+  flush: [204, ''],
+  close: [202, 'Closed'],
+  'check-access': [202, 'Checked'],
+  'check-user-access': [202, 'Checked'],
+  'publish-status': [202, 'Updated'],
 };
 
-const PROJECT_NOTIFICATION = /^\/internal\/projects\/([^/]+)\/(reload|close|check-access|publish-status)$/;
+const PROJECT_NOTIFICATION =
+  /^\/internal\/projects\/([^/]+)\/(reload|flush|close|check-access|publish-status)$/;
 const USER_NOTIFICATION = /^\/internal\/users\/([^/]+)\/check-access$/;
 
 /** Returns the notification a path names and the project or user ID in it, if it names one. */
@@ -774,12 +800,20 @@ function handleHttpRequest(
   const { notification, id } = match;
   // Not decoded: a valid project or user ID has digits only, and anything else is rejected with 400.
   notifications[notification](id, request.headers.authorization).then(
-    () => answer(response, 202, ACCEPTED[notification]),
+    () => answer(response, ...ANSWERS[notification]),
     (error: unknown) => {
-      const status = error instanceof TokenError || error instanceof AccessError ? error.status : 500;
+      const status =
+        error instanceof TokenError ||
+        error instanceof AccessError ||
+        error instanceof WritebackFailedError
+          ? error.status
+          : 500;
       // Only the message is logged, never the header: it contains the token.
       console.error(`Rejected a ${notification} notification:`, describeError(error));
-      answer(response, status, STATUS_CODES[status] ?? 'Error', status === 401 ? { 'WWW-Authenticate': 'Bearer' } : {});
+      // Only the reason of a failed writeback is shown: it is meant for the users anyway.
+      const text =
+        error instanceof WritebackFailedError ? error.message : (STATUS_CODES[status] ?? 'Error');
+      answer(response, status, text, status === 401 ? { 'WWW-Authenticate': 'Bearer' } : {});
     },
   );
 }

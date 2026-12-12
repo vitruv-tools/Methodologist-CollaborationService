@@ -414,6 +414,110 @@ describe('writing back', () => {
     expect(backend.requests).toEqual([]);
   });
 });
+describe('flushing', () => {
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  beforeEach(() => {
+    rooms = createRooms({ backend, writeback: { ...TIMINGS, debounceMs: 60_000, maxWaitMs: 60_000 } });
+  });
+
+  it('writes the changes back right away instead of after the delay', async () => {
+    const { doc } = await rooms.join('vsum:1', '1');
+    rename(doc, 'Vehicle');
+
+    expect(await rooms.flush('vsum:1')).toBeUndefined();
+
+    expect(storedName()).toBe('Vehicle');
+  });
+
+  it('does nothing for a project without a room', async () => {
+    expect(await rooms.flush('vsum:1')).toBeUndefined();
+
+    expect(backend.loads).toEqual([]);
+    expect(backend.requests).toEqual([]);
+  });
+
+  it('writes nothing if nothing changed', async () => {
+    await rooms.join('vsum:1', '1');
+
+    expect(await rooms.flush('vsum:1')).toBeUndefined();
+
+    expect(backend.requests).toEqual([]);
+  });
+
+  it('waits for a running writeback and then writes the changes made meanwhile', async () => {
+    const { doc } = await rooms.join('vsum:1', '1');
+    const saving = gate();
+    backend.nextSyncs.push(saving.interruption);
+    rename(doc, 'Vehicle');
+    void rooms.flush('vsum:1');
+    await vi.waitFor(() => expect(backend.requests).toHaveLength(1));
+    rename(doc, 'Truck');
+
+    const flushing = rooms.flush('vsum:1');
+    saving.open();
+
+    expect(await flushing).toBeUndefined();
+    expect(storedName()).toBe('Truck');
+  });
+
+  it('resolves with the reason if the backend rejects the changes, and writes them again next time', async () => {
+    backend.nextSyncs.push(new BackendError(400, 'status 400', 'View names must be unique'));
+    const { doc } = await rooms.join('vsum:1', '1');
+    rename(doc, 'Vehicle');
+
+    expect(await rooms.flush('vsum:1')).toBe('View names must be unique');
+    expect(storedName()).toBe('Car');
+
+    expect(await rooms.flush('vsum:1')).toBeUndefined();
+    expect(storedName()).toBe('Vehicle');
+    expect(writebackError(doc)).toBeNull();
+  });
+
+  it('resolves with the reason if the backend failed, and keeps retrying', async () => {
+    backend.nextSyncs.push(new BackendError(503, 'status 503'));
+    const { doc } = await rooms.join('vsum:1', '1');
+    rename(doc, 'Vehicle');
+
+    expect(await rooms.flush('vsum:1')).toBe('the backend answered with status 503');
+
+    await vi.waitFor(() => expect(storedName()).toBe('Vehicle'));
+  });
+
+  it('reports no failure once a reload discarded the rejected changes', async () => {
+    backend.nextSyncs.push(new BackendError(400, 'status 400', 'View names must be unique'));
+    const { doc } = await rooms.join('vsum:1', '1');
+    rename(doc, 'Vehicle');
+    expect(await rooms.flush('vsum:1')).toBe('View names must be unique');
+
+    await rooms.reload('vsum:1');
+
+    expect(await rooms.flush('vsum:1')).toBeUndefined();
+    expect(storedName()).toBe('Car');
+  });
+
+  it('waits for a running reload, after which the backend has everything', async () => {
+    const { doc } = await rooms.join('vsum:1', '1');
+    const loading = gate();
+    backend.nextLoads.push(loading.interruption);
+    rename(doc, 'Mine');
+    void rooms.reload('vsum:1');
+
+    let flushed = false;
+    const flushing = rooms.flush('vsum:1').then((error) => {
+      flushed = true;
+      return error;
+    });
+    await sleep(50);
+    expect(flushed).toBe(false);
+    loading.open();
+
+    expect(await flushing).toBeUndefined();
+    expect(backend.requests).toEqual([]);
+    expect(storedName()).toBe('Car');
+  });
+});
+
 describe('writing back a metamodel a client added', () => {
   const SLOW = { ...TIMINGS, debounceMs: 60_000, maxWaitMs: 60_000 };
   const stored = (sourceId: number) => backend.projects.get('1')?.metaModels.find((model) => model.sourceId === sourceId);
