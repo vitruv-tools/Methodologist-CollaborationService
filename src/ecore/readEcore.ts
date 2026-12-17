@@ -94,32 +94,8 @@ class EcoreReader {
     this.checkGenerics(root);
 
     const { known, extraAttributes } = splitAttributes(root, ['name', 'nsURI', 'nsPrefix']);
-    const extraChildren: XmlElement[] = [];
-    const pending: PendingClassifier[] = [];
-    for (const child of root.children) {
-      const classifier = child.name === 'eClassifiers' ? this.readClassifier(child) : undefined;
-      if (classifier) {
-        pending.push(classifier);
-      } else {
-        if (child.name === 'eSubpackages') {
-          this.unsupported.add('sub-packages');
-        }
-        extraChildren.push(child);
-      }
-    }
-    for (const { classifier } of pending) {
-      if (!this.classifiersByName.has(classifier.name)) {
-        this.classifiersByName.set(classifier.name, classifier);
-      }
-    }
-    for (const entry of pending) {
-      for (const [reference] of entry.references) {
-        const path = `${entry.classifier.name}/${reference.name}`;
-        if (!this.referencesByPath.has(path)) {
-          this.referencesByPath.set(path, reference);
-        }
-      }
-    }
+    const { pending, extraChildren } = this.readPackageChildren(root);
+    this.indexNames(pending);
     pending.forEach((entry) => this.resolve(entry));
 
     const ecorePackage: EcorePackage = {
@@ -134,6 +110,40 @@ class EcoreReader {
       classifiers: pending.map(({ classifier }) => classifier),
       unsupported: [...this.unsupported],
     };
+  }
+
+  /** Reads the package's classifiers; everything else stays as it is. */
+  private readPackageChildren(root: XmlElement): {
+    pending: PendingClassifier[];
+    extraChildren: XmlElement[];
+  } {
+    const pending: PendingClassifier[] = [];
+    const extraChildren: XmlElement[] = [];
+    for (const child of root.children) {
+      const classifier = child.name === 'eClassifiers' ? this.readClassifier(child) : undefined;
+      if (classifier) {
+        pending.push(classifier);
+        continue;
+      }
+      if (child.name === 'eSubpackages') {
+        this.unsupported.add('sub-packages');
+      }
+      extraChildren.push(child);
+    }
+    return { pending, extraChildren };
+  }
+
+  /**
+   * Indexes classifiers by name and references by path (`Class/reference`), the way the ecore
+   * refers to them. If two share a name, the first one counts.
+   */
+  private indexNames(pending: PendingClassifier[]): void {
+    for (const { classifier, references } of pending) {
+      setIfAbsent(this.classifiersByName, classifier.name, classifier);
+      for (const [reference] of references) {
+        setIfAbsent(this.referencesByPath, `${classifier.name}/${reference.name}`, reference);
+      }
+    }
   }
 
   /** Requires the usual prefixes, which {@link writeEcore} writes. */
@@ -403,10 +413,16 @@ function classifierKind(type: string | undefined): ClassifierKind | undefined {
 
 /** The type of an `xsi:type` without its prefix, e.g. `EClass` for `ecore:EClass`. */
 function localType(type: string | undefined): string | undefined {
-  if (type === undefined || !type.startsWith('ecore:')) {
+  if (!type?.startsWith('ecore:')) {
     return undefined;
   }
   return type.slice('ecore:'.length);
+}
+
+function setIfAbsent<V>(map: Map<string, V>, key: string, value: V): void {
+  if (!map.has(key)) {
+    map.set(key, value);
+  }
 }
 
 /** Separates the attributes the entries model from the ones kept unchanged. */

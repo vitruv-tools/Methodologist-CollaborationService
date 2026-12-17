@@ -20,7 +20,8 @@ import { serializeXml, type XmlAttribute, type XmlElement } from './xml.js';
 /** Namespace declarations an ecore file needs, added if the package doesn't have them. */
 const REQUIRED_ROOT_ATTRIBUTES: XmlAttribute[] = [
   { name: 'xmi:version', value: '2.0' },
-  { name: 'xmlns:xmi', value: 'http://www.omg.org/XMI' },
+  // An XML namespace name: an identifier that must be exactly this, never fetched over the network.
+  { name: 'xmlns:xmi', value: 'http://www.omg.org/XMI' }, // NOSONAR
   { name: 'xmlns:xsi', value: XSI_NAMESPACE },
   { name: 'xmlns:ecore', value: ECORE_NAMESPACE },
 ];
