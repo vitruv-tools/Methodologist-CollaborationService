@@ -176,6 +176,10 @@ interface PendingJoin {
  *   project has no room (then without asking the backend), and `503` if the status could not be
  *   loaded, so the backend sends the notification again. If the backend no longer has the project,
  *   the room is closed like for a close notification.
+ * - `POST /internal/projects/{id}/rule-sets`, called the same way after the project's constraint
+ *   rule sets changed, counts that change in the document's `status.ruleSetsRevision`, so the
+ *   clients load the rule sets again. It loads nothing from the backend and answers `202`, also if
+ *   the project has no room.
  * - Before the server closes a connection itself (`4403`, `4410`, `4412`), it drops every further
  *   message of it, also those that arrive while the connection is closing. If the client doesn't
  *   complete the close within `revokedCloseTimeoutMs`, the connection is terminated.
@@ -213,6 +217,7 @@ export function createCollaborationServer(options: CollaborationServerOptions): 
       close: notifyClose,
       'check-access': notifyCheckAccess,
       'publish-status': notifyPublishStatus,
+      'rule-sets': notifyRuleSets,
       'check-user-access': notifyCheckUserAccess,
     });
   });
@@ -261,6 +266,15 @@ export function createCollaborationServer(options: CollaborationServerOptions): 
       }
       throw new AccessError(503, `The publish status could not be loaded: ${describeError(error)}`);
     }
+  }
+
+  /**
+   * Handles the backend's notification that a project's constraint rule sets changed.
+   *
+   * @throws TokenError if the token isn't the backend's, AccessError (`400`) if the ID is invalid
+   */
+  async function notifyRuleSets(projectId: string, authorization: string | undefined): Promise<void> {
+    await rooms.markRuleSetsChanged(await checkNotification(projectId, authorization));
   }
 
   /**
@@ -737,7 +751,13 @@ class WritebackFailedError extends Error {
 }
 
 /** The backend's notifications about a project, by the last segment of their path. */
-type ProjectNotification = 'reload' | 'flush' | 'close' | 'check-access' | 'publish-status';
+type ProjectNotification =
+  | 'reload'
+  | 'flush'
+  | 'close'
+  | 'check-access'
+  | 'publish-status'
+  | 'rule-sets';
 
 /** The backend's notifications: those about a project, and the one about a user. */
 type Notification = ProjectNotification | 'check-user-access';
@@ -750,10 +770,11 @@ const ANSWERS: Record<Notification, [status: number, text: string]> = {
   'check-access': [202, 'Checked'],
   'check-user-access': [202, 'Checked'],
   'publish-status': [202, 'Updated'],
+  'rule-sets': [202, 'Updated'],
 };
 
 const PROJECT_NOTIFICATION =
-  /^\/internal\/projects\/([^/]+)\/(reload|flush|close|check-access|publish-status)$/;
+  /^\/internal\/projects\/([^/]+)\/(reload|flush|close|check-access|publish-status|rule-sets)$/;
 const USER_NOTIFICATION = /^\/internal\/users\/([^/]+)\/check-access$/;
 
 /** Returns the notification a path names and the project or user ID in it, if it names one. */

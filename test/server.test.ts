@@ -2050,3 +2050,44 @@ describe('publish-status notifications', () => {
     expect(docs.has('vsum:94')).toBe(false);
   });
 });
+
+describe('rule-sets notifications', () => {
+  const revisionOf = (doc: Y.Doc) => doc.getMap('status').get('ruleSetsRevision');
+
+  it('make every user of the project load the rule sets again, without asking the backend', async () => {
+    projects.add('95', { metaModels: [{ id: 101, sourceId: 1, name: 'Car' }] });
+    const owner = await connect('vsum:95', 'owner');
+    const viewer = await connect('vsum:95', 'viewer');
+    const loads = projects.loads.length;
+    const syncs = projects.requests.length;
+
+    const response = await notify('/internal/projects/95/rule-sets', await backendToken());
+
+    expect(response.status).toBe(202);
+    expect(await response.text()).toBe('Updated');
+    await arrives(owner.doc, () => revisionOf(owner.doc) === 1);
+    await arrives(viewer.doc, () => revisionOf(viewer.doc) === 1);
+
+    await notify('/internal/projects/95/rule-sets', await backendToken());
+
+    await arrives(viewer.doc, () => revisionOf(viewer.doc) === 2);
+    expect(projects.loads).toHaveLength(loads);
+    expect(projects.requests).toHaveLength(syncs);
+  });
+
+  it('do nothing for a project nobody has open', async () => {
+    const response = await notify('/internal/projects/96/rule-sets', await backendToken());
+
+    expect(response.status).toBe(202);
+    expect(docs.has('vsum:96')).toBe(false);
+  });
+
+  it('are rejected like reload notifications if the token or the project ID is invalid', async () => {
+    const userToken = `Bearer ${await keycloak.signToken({ roles: ['user'] })}`;
+
+    expect((await notify('/internal/projects/97/rule-sets')).status).toBe(401);
+    expect((await notify('/internal/projects/97/rule-sets', userToken)).status).toBe(403);
+    expect((await notify('/internal/projects/abc/rule-sets', await backendToken())).status).toBe(400);
+    expect((await notify('/internal/projects/97/rule-sets', await backendToken(), 'GET')).status).toBe(405);
+  });
+});

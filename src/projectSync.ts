@@ -16,6 +16,7 @@ import {
   MODELS,
   PUBLISH,
   RELATIONS,
+  RULE_SETS_REVISION,
   STATUS,
   VIEWS,
   WRITEBACK_ERROR,
@@ -665,6 +666,17 @@ export function setPublishStatus(doc: Doc, publish: PublishStatus): void {
     const { running, startedBy, latestVersion } = publish;
     doc.transact(() => status.set(PUBLISH, { running, startedBy, latestVersion }), SERVER_ORIGIN);
   }
+}
+
+/**
+ * Counts one more change of the project's constraint rule sets in `status`, so clients load them
+ * again. A value that isn't a positive whole number counts as none.
+ */
+export function bumpRuleSetsRevision(doc: Doc): void {
+  const status = doc.getMap(STATUS);
+  const current = status.get(RULE_SETS_REVISION);
+  const next = (typeof current === 'number' && Number.isSafeInteger(current) && current > 0 ? current : 0) + 1;
+  doc.transact(() => status.set(RULE_SETS_REVISION, next), SERVER_ORIGIN);
 }
 
 /** Reports why the last writeback failed in `status`, or that it succeeded (`null`). */
