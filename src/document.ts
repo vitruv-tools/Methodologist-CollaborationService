@@ -10,7 +10,7 @@ import type { Map as YMap, Text as YText } from 'yjs';
  * relations  key → { backendId, sourceId, targetId, reactionFileId, fineGranular, softDeleted, softDeletedVia }
  * views      key → { backendId, name, description, fileStorageId, metaModelIds, softDeleted, softDeletedVia }
  * layout     { metaModels: metaModelId → { x, y }, reactions: metaModelId → …, other stored keys }
- * status     { writebackError, epoch }
+ * status     { writebackError, epoch, publish, ruleSetsRevision }
  * ```
  *
  * - Each of `models`, `relations` and `views` is a `Y.Map` whose values are `Y.Map`s with the
@@ -66,6 +66,8 @@ export const WRITEBACK_ERROR = 'writebackError' satisfies keyof StatusFields;
 export const EPOCH = 'epoch' satisfies keyof StatusFields;
 /** Field of {@link STATUS} that tells whether a publish is running. See {@link StatusFields}. */
 export const PUBLISH = 'publish' satisfies keyof StatusFields;
+/** Field of {@link STATUS} that changes when the constraint rule sets change. See {@link StatusFields}. */
+export const RULE_SETS_REVISION = 'ruleSetsRevision' satisfies keyof StatusFields;
 
 /** URL parameter in which a client sends the {@link EPOCH} of its document when it connects. */
 export const EPOCH_PARAM = 'epoch';
@@ -244,6 +246,15 @@ export interface StatusFields {
    * running publish, which may be over meanwhile.
    */
   publish: PublishStatus;
+  /**
+   * Counts the changes of the project's constraint rule sets that the backend announced while the
+   * room was open. The rule sets aren't in the document: when the value changes, clients load them
+   * again (`GET /api/v1/vsums/{id}/rule-sets`). Missing until the first change; a room opened again
+   * from a kept document keeps its value. Clients compare it for equality only: a new document
+   * (e.g. after a restart) starts again at 1. A client also loads them again after reconnecting, as
+   * it may have missed changes meanwhile.
+   */
+  ruleSetsRevision: number;
 }
 
 /** Whether a publish of a project is running, as the backend reports it. */
