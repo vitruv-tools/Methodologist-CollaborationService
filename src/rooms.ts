@@ -1,7 +1,17 @@
 import { docs, getYDoc, type WSSharedDoc } from 'y-websocket/bin/utils';
 import { BackendError, type BackendClient, type ProjectDetails } from './backend.js';
-import { EPOCH, PUBLISH, STATUS } from './document.js';
+import { EPOCH, MODELS, PUBLISH, STATUS } from './document.js';
 import { describeError } from './errors.js';
+import {
+  contentKeys,
+  hasContents,
+  liveModelKeys,
+  positionsByName,
+  projectModelKeys,
+  removeContents,
+  setContents,
+  storedPositions,
+} from './metaModelContents.js';
 import {
   applyBackendState,
   applyProject,
@@ -197,6 +207,8 @@ interface DormantRoom {
   readonly known: ProjectDetails | undefined;
   /** When the room was dropped, by {@link DormantRoomOptions.now}. */
   readonly droppedAt: number;
+  /** The ecore each metamodel's contents were loaded from, see `Room.ecores`. */
+  readonly ecores: ReadonlyMap<string, string>;
 }
 
 interface Room {
@@ -239,6 +251,29 @@ interface Room {
   publishShown: number;
   /** Ends the wait before the next attempt to load the publish status, e.g. when the room is dropped. */
   wakePublishStatus?: () => void;
+  /**
+   * The ecore each metamodel's contents were loaded from, by library ID, to tell on reload whether
+   * the backend changed it.
+   */
+  ecores: Map<string, string>;
+  /**
+   * Increased whenever all contents were brought up to date with the backend (on reload), so that
+   * contents loaded before are dropped instead of applied over newer ones.
+   */
+  contentsGeneration: number;
+  /** The running load of contents, see {@link requestContents}. */
+  contentsLoading?: Promise<void>;
+  /** Whether the running load of contents must look once more for contents to load. */
+  contentsRequested: boolean;
+  /** Metamodels whose ecore may have changed in the backend but could not be loaded yet. */
+  contentsToCheck: Set<string>;
+  /**
+   * Metamodels whose ecore the backend refused to give (e.g. `404`), so asking again would not
+   * help. They are asked for again after a reload, or after they were deleted and restored.
+   */
+  contentsRefused: Set<string>;
+  /** Ends the wait before the next attempt to load contents, e.g. when the room is dropped. */
+  wakeContents?: () => void;
 }
 
 /**
@@ -301,10 +336,17 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       reloadRequested: false,
       publishLoads: 0,
       publishShown: 0,
+      ecores: new Map(kept?.ecores ?? []),
+      contentsGeneration: 0,
+      contentsRequested: false,
+      contentsToCheck: new Set(),
+      contentsRefused: new Set(),
     };
     room.loaded = backend
       .getProject(projectId)
-      .then((project) => loaded(room, project, kept))
+      .then(async (project) =>
+        loaded(room, project, kept, await loadEcores(projectId, projectModelKeys(project))),
+      )
       .catch((error: unknown) => {
         if (kept !== undefined && error instanceof BackendError && error.status === 404) {
           forgetDormant(name, kept); // the project is gone; if it is restored, it starts anew
@@ -317,27 +359,38 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
   }
 
   /**
-   * Fills the document with the loaded project, or with the kept document of the dropped room and
-   * the changes the backend got since, and starts writing its changes back.
+   * Fills the document with the loaded project and its metamodels' contents, or with the kept
+   * document of the dropped room and the changes the backend got since, and starts writing its
+   * changes back.
    */
-  function loaded(room: Room, project: ProjectDetails, kept: DormantRoom | undefined): void {
+  function loaded(
+    room: Room,
+    project: ProjectDetails,
+    kept: DormantRoom | undefined,
+    ecores: Map<string, string | Error>,
+  ): void {
     if (room.dropped) {
       throw room.removed ? new ProjectRemovedError() : new RoomsClosedError();
     }
-    let skipped: string[];
+    let skipped: string[] = [];
     if (kept === undefined) {
-      skipped = fillDocument(room.doc, project);
+      room.doc.transact(() => {
+        skipped = fillDocument(room.doc, project);
+        applyContents(room, project.layout, ecores);
+      }, SERVER_ORIGIN);
     } else {
       // The same document as before, so clients with the epoch can merge theirs into it.
       Y.applyUpdate(room.doc, kept.state, SERVER_ORIGIN);
-      // Only if the backend changed the project meanwhile, like a reload, since the backend wins:
-      // otherwise the room is the one that was dropped, and what a live room keeps but the backend
-      // doesn't have (drafts never written back, deleted elements) stays, so changes made offline
-      // to it are kept too.
-      skipped =
-        kept.known !== undefined && isSameBackendState(kept.known, project)
-          ? []
-          : applyProject(room.doc, project);
+      room.doc.transact(() => {
+        // Only if the backend changed the project meanwhile, like a reload, since the backend wins:
+        // otherwise the room is the one that was dropped, and what a live room keeps but the
+        // backend doesn't have (drafts never written back, deleted elements) stays, so changes made
+        // offline to it are kept too. The same for the contents of each metamodel.
+        if (kept.known === undefined || !isSameBackendState(kept.known, project)) {
+          skipped = applyProject(room.doc, project);
+        }
+        applyContents(room, project.layout, ecores);
+      }, SERVER_ORIGIN);
       forgetDormant(room.name, kept);
     }
     // Not set again in a kept document: every change adds to its history.
@@ -376,7 +429,158 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
     // Users who open the project while a publish runs see it. Not awaited: the project can be
     // edited without it.
     void loadPublishStatusOnOpen(room);
+    requestContents(room);
     dropIfDone(room);
+  }
+
+  /**
+   * Loads the ecore of each of these metamodels of a project, all at once. A failed load gives its
+   * error instead.
+   */
+  async function loadEcores(projectId: string, keys: string[]): Promise<Map<string, string | Error>> {
+    const results = await Promise.allSettled(
+      keys.map((key) => backend.getMetaModelEcore(projectId, key)),
+    );
+    return new Map(
+      keys.map((key, index): [string, string | Error] => {
+        const result = results[index] as PromiseSettledResult<string>;
+        if (result.status === 'fulfilled') {
+          return [key, result.value];
+        }
+        return [key, result.reason instanceof Error ? result.reason : new Error(String(result.reason))];
+      }),
+    );
+  }
+
+  /**
+   * Brings loaded ecores into the document, within the caller's transaction. A metamodel that isn't
+   * deleted and has its project copy gets contents if it has none, and new ones if its ecore isn't
+   * the one they were loaded from (the backend wins). Its classes keep their positions by name,
+   * else get those stored in the project's `layout`. Contents of metamodels the document no longer
+   * has are removed.
+   */
+  function applyContents(room: Room, layout: unknown, ecores: Map<string, string | Error>): void {
+    removeOrphanedContents(room);
+    const live = new Set(liveModelKeys(room.doc));
+    for (const [key, ecore] of ecores) {
+      if (ecore instanceof Error) {
+        const retrying = isRetryable(ecore) ? ', trying again later' : '';
+        console.error(
+          `Loading the ecore of metamodel ${key} of ${room.name} failed${retrying}: ${describeError(ecore)}`,
+        );
+        (isRetryable(ecore) ? room.contentsToCheck : room.contentsRefused).add(key);
+        continue;
+      }
+      room.contentsToCheck.delete(key);
+      const loaded = hasContents(room.doc, key);
+      if (!live.has(key) || (loaded && room.ecores.get(key) === ecore)) {
+        continue;
+      }
+      const positions = loaded
+        ? new Map([...storedPositions(layout, key), ...positionsByName(room.doc, key)])
+        : storedPositions(layout, key);
+      setContents(room.doc, key, ecore, positions);
+      room.ecores.set(key, ecore);
+    }
+  }
+
+  /** Removes the contents of metamodels the document no longer has, e.g. deleted for good. */
+  function removeOrphanedContents(room: Room): void {
+    const models = room.doc.getMap(MODELS);
+    for (const key of contentKeys(room.doc)) {
+      if (!models.has(key)) {
+        removeContents(room.doc, key);
+        room.ecores.delete(key);
+        room.contentsToCheck.delete(key);
+      }
+    }
+  }
+
+  /**
+   * Loads the contents the document lacks, e.g. of a metamodel that was added or restored and now
+   * has its project copy, and those whose ecore could not be checked after a reload. Starts a load
+   * unless one is running; then that one looks once more when it is done. While the backend fails,
+   * it is tried again with a growing delay, as long as the room exists.
+   */
+  function requestContents(room: Room): void {
+    if (room.dropped || !room.isLoaded) {
+      return;
+    }
+    room.contentsRequested = true;
+    room.contentsLoading ??= runContentsLoad(room)
+      .catch((error: unknown) => {
+        // Unexpected, so not tried again before the next writeback or reload asks for it.
+        room.contentsRequested = false;
+        console.error(`Loading the contents of ${room.name} failed: ${describeError(error)}`);
+      })
+      .finally(() => {
+        room.contentsLoading = undefined;
+        // Asked for after the load looked for the last time, but before it ended.
+        if (room.contentsRequested) {
+          requestContents(room);
+        }
+      });
+  }
+
+  async function runContentsLoad(room: Room): Promise<void> {
+    for (let failures = 0; room.contentsRequested && !room.dropped; ) {
+      room.contentsRequested = false;
+      const keys = contentsToLoad(room);
+      if (keys.length === 0) {
+        continue;
+      }
+      const generation = room.contentsGeneration;
+      const ecores = await loadEcores(room.projectId, keys);
+      if (room.dropped) {
+        return;
+      }
+      if (generation !== room.contentsGeneration) {
+        // A reload brought newer contents meanwhile; look again what is still missing.
+        room.contentsRequested = true;
+        continue;
+      }
+      room.doc.transact(() => applyContents(room, room.known?.layout, ecores), SERVER_ORIGIN);
+      if (![...ecores.values()].some((ecore) => ecore instanceof Error && isRetryable(ecore))) {
+        failures = 0;
+        continue;
+      }
+      const { minRetryDelayMs, maxRetryDelayMs } = { ...DEFAULT_WRITEBACK_TIMINGS, ...definedTimings };
+      await waitForContentsRetry(room, Math.min(minRetryDelayMs * 2 ** failures, maxRetryDelayMs));
+      failures += 1;
+      room.contentsRequested = true;
+    }
+  }
+
+  /**
+   * The metamodels whose contents must be loaded: those that aren't deleted, have their project
+   * copy and have no contents yet or must be checked, except those the backend refused.
+   */
+  function contentsToLoad(room: Room): string[] {
+    const live = liveModelKeys(room.doc);
+    // A metamodel deleted and restored meanwhile is asked for again.
+    for (const key of room.contentsRefused) {
+      if (!live.includes(key)) {
+        room.contentsRefused.delete(key);
+      }
+    }
+    return live.filter(
+      (key) =>
+        !room.contentsRefused.has(key) &&
+        (!hasContents(room.doc, key) || room.contentsToCheck.has(key)),
+    );
+  }
+
+  /** Waits before the next attempt to load contents; dropping the room ends the wait early. */
+  function waitForContentsRetry(room: Room, delay: number): Promise<void> {
+    return new Promise<void>((resolve) => {
+      const done = () => {
+        clearTimeout(timer);
+        room.wakeContents = undefined;
+        resolve();
+      };
+      const timer = setTimeout(done, delay);
+      room.wakeContents = done;
+    });
   }
 
   /**
@@ -455,10 +659,18 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
     }
   }
 
+  /**
+   * Brings the backend's IDs into the document after a sync request, and with them the contents of
+   * metamodels that now have their project copy. Contents of metamodels deleted for good go.
+   */
   function refresh(room: Room, sent: SentState, project: ProjectDetails, applied: boolean): void {
-    applyBackendState(room.doc, sent, project, { applied });
+    room.doc.transact(() => {
+      applyBackendState(room.doc, sent, project, { applied });
+      removeOrphanedContents(room);
+    }, SERVER_ORIGIN);
     room.known = project;
     room.unconfirmed = undefined;
+    requestContents(room);
   }
 
   function reportFailure(room: Room, error: unknown, retryInMs: number | undefined): void {
@@ -527,6 +739,7 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       state: Y.encodeStateAsUpdate(room.doc),
       known: room.reloadCutShort ? undefined : room.known,
       droppedAt: dormancy.now(),
+      ecores: new Map(room.ecores),
     });
     for (const [name, kept] of dormant) {
       if (dormant.size <= dormancy.maxRooms && !isExpired(kept)) {
@@ -564,6 +777,7 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
     room.dropped = true;
     room.wakeReload?.();
     room.wakePublishStatus?.();
+    room.wakeContents?.();
     room.writeback?.dispose();
     if (rooms.get(room.name) === room) {
       rooms.delete(room.name);
@@ -600,11 +814,19 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       room.reloadRequested = false;
       await writeback.pause();
       const project = await loadAgain(room);
-      if (project === undefined) {
+      const ecores = project && (await loadEcores(room.projectId, projectModelKeys(project)));
+      if (project === undefined || ecores === undefined || room.dropped) {
         room.reloadCutShort = true; // the document may lack the backend's change
         break; // the room was dropped or nobody uses it anymore
       }
-      const skipped = applyProject(room.doc, project);
+      // Asked for again: the backend may have the metamodel now.
+      room.contentsRefused.clear();
+      let skipped: string[] = [];
+      room.doc.transact(() => {
+        skipped = applyProject(room.doc, project);
+        applyContents(room, project.layout, ecores);
+      }, SERVER_ORIGIN);
+      room.contentsGeneration += 1;
       if (skipped.length > 0) {
         console.error(
           `Left out layout entries of ${room.name} that can't be stored: ${skipped.join(', ')}`,
@@ -618,6 +840,7 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       // The document has the backend's state now, or nobody uses it and it is dropped next.
       writeback.resume({ discardChanges: true });
       room.writebackFailure = undefined;
+      requestContents(room);
       dropIfDone(room);
     }
   }
