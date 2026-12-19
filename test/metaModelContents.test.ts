@@ -92,7 +92,7 @@ describe('setContents', () => {
     expect(book.get('supertypes')).toContainEqual({ kind: 'local', id: itemId, fallback: 'Item' });
     const [, category] = classifierNamed(doc, 'BookCategory');
     expect(category.get('kind')).toBe('enum');
-    expect((category.get('literals') as YArray<YMap<unknown>>).length).toBe(3);
+    expect(category.get('literals') as YArray<YMap<unknown>>).toHaveLength(3);
   });
 
   it('gives back the same ecore when read back', () => {

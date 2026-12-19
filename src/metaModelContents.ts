@@ -432,7 +432,7 @@ function yArray(items: YMap<unknown>[]): YArray<YMap<unknown>> {
 
 function text(value: unknown): string {
   if (value instanceof Y.Text) {
-    return value.toString();
+    return value.toJSON();
   }
   return typeof value === 'string' ? value : '';
 }
