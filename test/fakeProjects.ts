@@ -16,6 +16,8 @@ interface StoredModel {
   /** Files of the project's copy; a copy made by a sync request gets new ones. */
   ecoreFileId?: number;
   genModelFileId?: number;
+  /** The ecore of the project's copy; {@link minimalEcore} of its name if not set. */
+  ecore?: string;
 }
 
 interface StoredView {
@@ -57,6 +59,12 @@ export type Interruption =
   /** Waits until `gate` resolves (see {@link gate}), then handles the call normally. */
   | { gate: Promise<void> };
 
+/** An ecore file with an empty package of this name. */
+export function minimalEcore(name: string): string {
+  const escaped = name.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('"', '&quot;');
+  return `<ecore:EPackage xmlns:ecore="http://www.eclipse.org/emf/2002/Ecore" name="${escaped}" nsURI="urn:${escaped}" nsPrefix="${escaped}"/>`;
+}
+
 /** The publish status of a project nobody ever published. */
 export const NO_PUBLISH: PublishStatus = { running: false, startedBy: null, latestVersion: null };
 
@@ -97,6 +105,10 @@ export class FakeProjects implements BackendClient {
   readonly publishStatusLoads: string[] = [];
   /** Interruptions of the next loads of a publish status, in order. */
   readonly nextPublishStatusLoads: Interruption[] = [];
+  /** The ecores loaded, as `{projectId}/{metaModelId}`, in order. */
+  readonly ecoreLoads: string[] = [];
+  /** Interruptions of the next loads of an ecore, in order. */
+  readonly nextEcoreLoads: Interruption[] = [];
   private nextId = 1000;
   /**
    * Reaction files generated for low-code mappings, by relation pair, elements and template: the
@@ -188,6 +200,23 @@ export class FakeProjects implements BackendClient {
       throw new BackendError(404, 'The backend answered GET with status 404');
     }
     return { ...status };
+  }
+
+  /**
+   * Answers the ecore of a metamodel the project has and hasn't removed, like the real backend, as
+   * it is when it is asked.
+   */
+  async getMetaModelEcore(projectId: string, metaModelId: string): Promise<string> {
+    this.ecoreLoads.push(`${projectId}/${metaModelId}`);
+    const model = this.missing.has(projectId)
+      ? undefined
+      : this.projects.get(projectId)?.metaModels.find((candidate) => String(candidate.sourceId) === metaModelId);
+    const ecore = model && (model.ecore ?? minimalEcore(model.name));
+    await this.interrupt(this.nextEcoreLoads);
+    if (ecore === undefined) {
+      throw new BackendError(404, 'The backend answered GET with status 404');
+    }
+    return ecore;
   }
 
   async syncChanges(projectId: string, changes: SyncChanges): Promise<void> {

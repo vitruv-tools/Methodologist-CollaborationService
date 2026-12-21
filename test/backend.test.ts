@@ -340,3 +340,43 @@ describe('publish status', () => {
     expect((error as BackendError).status).toBe(404);
   });
 });
+
+describe('metamodel ecore', () => {
+  const ECORE = '<ecore:EPackage xmlns:ecore="http://www.eclipse.org/emf/2002/Ecore" name="cars"/>';
+
+  it('is loaded with the service token, by library metamodel ID', async () => {
+    answer = () => ({ status: 200, body: { data: { ecore: ECORE }, message: null } });
+
+    expect(await client.getMetaModelEcore('7', '12')).toBe(ECORE);
+    expect(backend.requests).toMatchObject([
+      { method: 'GET', path: '/api/internal/v1/vsums/7/meta-models/12/ecore', authorization: 'Bearer token-1' },
+    ]);
+  });
+
+  it('accepts an empty ecore, which then fails to be read as one', async () => {
+    answer = () => ({ status: 200, body: { data: { ecore: '' }, message: null } });
+
+    expect(await client.getMetaModelEcore('7', '12')).toBe('');
+  });
+
+  it.each([
+    ['no data', null],
+    ['no ecore', {}],
+    ['the ecore as a number', { ecore: 5 }],
+  ])('rejects an answer with %s', async (_case, data) => {
+    answer = () => ({ status: 200, body: { data, message: null } });
+
+    const error = await failure(client.getMetaModelEcore('7', '12'));
+
+    expect(error).toBeInstanceOf(BackendError);
+    expect((error as BackendError).status).toBe(200);
+  });
+
+  it('passes 404 on', async () => {
+    answer = () => ({ status: 404 });
+
+    const error = await failure(client.getMetaModelEcore('7', '12'));
+
+    expect((error as BackendError).status).toBe(404);
+  });
+});

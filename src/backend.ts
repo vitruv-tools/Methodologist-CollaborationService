@@ -158,6 +158,16 @@ export interface BackendClient {
    * @throws ServiceTokenError if no token can be got from Keycloak
    */
   getPublishStatus(projectId: string): Promise<PublishStatus>;
+  /**
+   * Loads the ecore of a project's metamodel, as the project has it. `metaModelId` is the library
+   * ID, like in sync requests (`GET /api/internal/v1/vsums/{id}/meta-models/{metaModelId}/ecore`,
+   * answering `{ ecore }`, the twin of the `PUT` the server saves an ecore with).
+   *
+   * @throws BackendError if the backend fails, answers with an error (`404` if the project doesn't
+   *     exist or is in the trash, or the metamodel isn't part of it) or answers without an ecore
+   * @throws ServiceTokenError if no token can be got from Keycloak
+   */
+  getMetaModelEcore(projectId: string, metaModelId: string): Promise<string>;
 }
 
 export interface BackendClientOptions {
@@ -237,6 +247,19 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
         throw new BackendError(200, `The backend answered with an invalid publish status of project ${projectId}`);
       }
       return { running, startedBy, latestVersion: latestVersion as number | null };
+    },
+    async getMetaModelEcore(projectId, metaModelId) {
+      const path = `${projectPath(projectId)}/meta-models/${encodeURIComponent(metaModelId)}/ecore`;
+      const body = await send('GET', path);
+      const data = (body as { data?: { ecore?: unknown } | null } | undefined)?.data;
+      const ecore = data?.ecore;
+      if (typeof ecore !== 'string') {
+        throw new BackendError(
+          200,
+          `The backend answered without the ecore of metamodel ${metaModelId} of project ${projectId}`,
+        );
+      }
+      return ecore;
     },
   };
 }
