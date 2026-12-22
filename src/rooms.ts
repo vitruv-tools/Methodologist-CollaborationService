@@ -1,6 +1,8 @@
+import { isDeepStrictEqual } from 'node:util';
 import { docs, getYDoc, type WSSharedDoc } from 'y-websocket/bin/utils';
 import { BackendError, type BackendClient, type ProjectDetails } from './backend.js';
-import { EPOCH, MODELS, PUBLISH, STATUS } from './document.js';
+import { EPOCH, LAYOUT, MODELS, PUBLISH, STATUS, STORED_UML_LAYOUT } from './document.js';
+import { writeEcore } from './ecore/writeEcore.js';
 import { describeError } from './errors.js';
 import {
   contentKeys,
@@ -8,9 +10,12 @@ import {
   liveModelKeys,
   positionsByName,
   projectModelKeys,
+  readContents,
   removeContents,
+  savableModelKeys,
   setContents,
   storedPositions,
+  umlLayoutToStore,
 } from './metaModelContents.js';
 import {
   applyBackendState,
@@ -24,6 +29,7 @@ import {
   toSyncChanges,
   type SentState,
 } from './projectSync.js';
+import type { EcoreModel } from './ecore/model.js';
 import { ServiceTokenError } from './serviceToken.js';
 import { Y } from './yjs.js';
 import {
@@ -209,6 +215,8 @@ interface DormantRoom {
   readonly droppedAt: number;
   /** The ecore each metamodel's contents were loaded from, see `Room.ecores`. */
   readonly ecores: ReadonlyMap<string, string>;
+  /** See `Room.savedEcores`. */
+  readonly savedEcores: ReadonlyMap<string, string>;
 }
 
 interface Room {
@@ -256,6 +264,12 @@ interface Room {
    * the backend changed it.
    */
   ecores: Map<string, string>;
+  /**
+   * The ecore of each metamodel's contents as the server wrote it when they were loaded or last
+   * saved, by library ID. A metamodel is saved only if its contents give another ecore now, so one
+   * nobody changed isn't sent (the ecore the server writes needn't be the loaded one byte for byte).
+   */
+  savedEcores: Map<string, string>;
   /**
    * Increased whenever all contents were brought up to date with the backend (on reload), so that
    * contents loaded before are dropped instead of applied over newer ones.
@@ -337,6 +351,7 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       publishLoads: 0,
       publishShown: 0,
       ecores: new Map(kept?.ecores ?? []),
+      savedEcores: new Map(kept?.savedEcores ?? []),
       contentsGeneration: 0,
       contentsRequested: false,
       contentsToCheck: new Set(),
@@ -481,6 +496,7 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
         : storedPositions(layout, key);
       setContents(room.doc, key, ecore, positions);
       room.ecores.set(key, ecore);
+      room.savedEcores.set(key, writeEcore(readContents(room.doc, key) as EcoreModel));
     }
   }
 
@@ -491,6 +507,7 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       if (!models.has(key)) {
         removeContents(room.doc, key);
         room.ecores.delete(key);
+        room.savedEcores.delete(key);
         room.contentsToCheck.delete(key);
       }
     }
@@ -540,6 +557,8 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
         continue;
       }
       room.doc.transact(() => applyContents(room, room.known?.layout, ecores), SERVER_ORIGIN);
+      // Contents a check kept may have been edited while it ran, and weren't saved meanwhile.
+      markUnsavedContents(room);
       if (![...ecores.values()].some((ecore) => ecore instanceof Error && isRetryable(ecore))) {
         failures = 0;
         continue;
@@ -640,7 +659,11 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
     }
   }
 
-  /** Writes the current state back, then brings the backend's IDs into the document. */
+  /**
+   * Writes the current state back, then brings the backend's IDs into the document, then saves the
+   * metamodels whose contents changed. Sync request first, so that a new metamodel has its
+   * project copy before its ecore is saved.
+   */
   async function write(room: Room): Promise<void> {
     if (room.unconfirmed !== undefined) {
       // The last request may have reached the backend even though it failed, so its new elements
@@ -656,6 +679,64 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       console.error(
         `Loading ${room.name} after writing it back failed; it is loaded again before the next writeback: ${describeError(error)}`,
       );
+    }
+    await saveContents(room);
+  }
+
+  /**
+   * Saves the ecore of each metamodel that isn't deleted, is editable and whose contents changed
+   * since they were loaded or last saved, one after another. One that fails doesn't stop the others;
+   * the first failure is thrown afterwards, so the writeback reports it and tries again.
+   */
+  async function saveContents(room: Room): Promise<void> {
+    let failure: unknown;
+    for (const key of savableModelKeys(room.doc)) {
+      // The backend may have changed the ecore meanwhile, and it wins: saved after the reload or
+      // the check instead, if the contents stay (see markUnsavedContents).
+      if (room.reloading !== undefined || room.contentsToCheck.has(key)) {
+        continue;
+      }
+      const ecore = writeEcore(readContents(room.doc, key) as EcoreModel);
+      if (ecore === room.savedEcores.get(key)) {
+        continue;
+      }
+      try {
+        await backend.saveMetaModelEcore(room.projectId, key, ecore);
+      } catch (error) {
+        failure ??= error;
+        continue;
+      }
+      room.savedEcores.set(key, ecore);
+      // The backend has this ecore now, so a reload doesn't take it for a change of the backend.
+      room.ecores.set(key, ecore);
+    }
+    if (failure !== undefined) {
+      throw failure;
+    }
+  }
+
+  /**
+   * Starts a writeback if the document has metamodel contents or class positions that aren't
+   * saved, e.g. edited right before a reload that kept them since the backend's ecore didn't
+   * change: the reload counts all changes as written.
+   */
+  function markUnsavedContents(room: Room): void {
+    const changedEcore = savableModelKeys(room.doc).some(
+      (key) =>
+        !room.contentsToCheck.has(key) &&
+        writeEcore(readContents(room.doc, key) as EcoreModel) !== room.savedEcores.get(key),
+    );
+    // The layout in the document is the backend's after a reload or writeback.
+    const stored: unknown = room.doc.getMap(LAYOUT).toJSON()[STORED_UML_LAYOUT];
+    const models = room.doc.getMap(MODELS);
+    const storedPositions = Object.fromEntries(
+      Object.entries(isRecord(stored) ? stored : {}).filter(
+        ([key, positions]) => models.has(key) && isRecord(positions) && Object.keys(positions).length > 0,
+      ),
+    );
+    const changedPositions = !isDeepStrictEqual(umlLayoutToStore(room.doc, stored), storedPositions);
+    if (changedEcore || changedPositions) {
+      room.writeback?.markChanged();
     }
   }
 
@@ -740,6 +821,7 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       known: room.reloadCutShort ? undefined : room.known,
       droppedAt: dormancy.now(),
       ecores: new Map(room.ecores),
+      savedEcores: new Map(room.savedEcores),
     });
     for (const [name, kept] of dormant) {
       if (dormant.size <= dormancy.maxRooms && !isExpired(kept)) {
@@ -840,6 +922,7 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       // The document has the backend's state now, or nobody uses it and it is dropped next.
       writeback.resume({ discardChanges: true });
       room.writebackFailure = undefined;
+      markUnsavedContents(room);
       requestContents(room);
       dropIfDone(room);
     }
@@ -1059,4 +1142,8 @@ function reasonForUsers(error: unknown): string {
     return error.message;
   }
   return 'an unexpected error occurred';
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

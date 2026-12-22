@@ -135,6 +135,17 @@ export function liveModelKeys(doc: Doc): string[] {
   return keys;
 }
 
+/**
+ * The keys of the metamodels whose contents the server saves: those of {@link liveModelKeys} that
+ * have contents and are editable.
+ */
+export function savableModelKeys(doc: Doc): string[] {
+  return liveModelKeys(doc).filter((key) => {
+    const ecorePackage = doc.getMap(PACKAGE).get(key);
+    return ecorePackage instanceof Y.Map && ecorePackage.get('editable' satisfies keyof PackageFields) === true;
+  });
+}
+
 /** The library IDs of a project's metamodels that aren't removed, as keys of the document. */
 export function projectModelKeys(project: ProjectDetails): string[] {
   return (project.metaModels ?? [])
@@ -160,8 +171,8 @@ export function storedPositions(layout: unknown, key: string): Map<string, Posit
 }
 
 /**
- * The class positions of a metamodel in the document, by class name. Of classes with the same
- * name, the first wins.
+ * The class positions of a metamodel in the document, by class name. Deleted classes are left
+ * out. Of classes with the same name, the first wins.
  */
 export function positionsByName(doc: Doc, key: string): Map<string, Position> {
   const positions = new Map<string, Position>();
@@ -172,12 +183,38 @@ export function positionsByName(doc: Doc, key: string): Map<string, Position> {
   }
   for (const [id, position] of layout.entries()) {
     const classifier = classifiers.get(id);
-    const name = classifier instanceof Y.Map ? classifier.get('name') : undefined;
+    if (!(classifier instanceof Y.Map) || classifier.get('softDeleted') === true) {
+      continue;
+    }
+    const name = classifier.get('name');
     if (typeof name === 'string' && isPosition(position) && !positions.has(name)) {
       positions.set(name, { x: position.x, y: position.y });
     }
   }
   return positions;
+}
+
+/**
+ * The class positions to store in the project's layout (under {@link STORED_UML_LAYOUT}), by
+ * library metamodel ID and class name: those in the document for metamodels with contents, and the
+ * `stored` ones for the other metamodels the document has, e.g. removed ones or those whose
+ * contents couldn't be loaded. Metamodels without positions, and those the document no longer has,
+ * are left out.
+ */
+export function umlLayoutToStore(doc: Doc, stored: unknown): Record<string, Record<string, Position>> {
+  const result: Record<string, Record<string, Position>> = {};
+  for (const key of doc.getMap(MODELS).keys()) {
+    let positions: Record<string, unknown> | undefined;
+    if (hasContents(doc, key)) {
+      positions = Object.fromEntries(positionsByName(doc, key));
+    } else if (isObject(stored) && isObject(stored[key])) {
+      positions = stored[key];
+    }
+    if (positions !== undefined && Object.keys(positions).length > 0) {
+      result[key] = positions as Record<string, Position>;
+    }
+  }
+  return result;
 }
 
 /**

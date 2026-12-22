@@ -379,4 +379,23 @@ describe('metamodel ecore', () => {
 
     expect((error as BackendError).status).toBe(404);
   });
+
+  it('is saved with the service token, by library metamodel ID', async () => {
+    await client.saveMetaModelEcore('7', '12', ECORE);
+
+    expect(backend.requests).toMatchObject([
+      { method: 'PUT', path: '/api/internal/v1/vsums/7/meta-models/12/ecore', authorization: 'Bearer token-1' },
+    ]);
+    expect(JSON.parse(backend.requests[0]?.body ?? '')).toEqual({ ecore: ECORE });
+  });
+
+  it("fails to save with the backend's status and message", async () => {
+    answer = () => ({ status: 400, body: { message: 'The ecore is not valid XML' } });
+
+    const error = await failure(client.saveMetaModelEcore('7', '12', '<broken'));
+
+    expect(error).toBeInstanceOf(BackendError);
+    expect((error as BackendError).status).toBe(400);
+    expect((error as BackendError).detail).toBe('The ecore is not valid XML');
+  });
 });

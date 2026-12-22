@@ -168,6 +168,16 @@ export interface BackendClient {
    * @throws ServiceTokenError if no token can be got from Keycloak
    */
   getMetaModelEcore(projectId: string, metaModelId: string): Promise<string>;
+  /**
+   * Saves the ecore of a project's metamodel, by library ID like {@link getMetaModelEcore}. Only
+   * the project's copy changes (`PUT /api/internal/v1/vsums/{id}/meta-models/{metaModelId}/ecore`).
+   *
+   * @throws BackendError if the backend fails or answers with an error (`404` if the project doesn't
+   *     exist or is in the trash, or the metamodel isn't part of it; `400` if the ecore is blank or
+   *     not well-formed XML)
+   * @throws ServiceTokenError if no token can be got from Keycloak
+   */
+  saveMetaModelEcore(projectId: string, metaModelId: string, ecore: string): Promise<void>;
 }
 
 export interface BackendClientOptions {
@@ -260,6 +270,10 @@ export function createBackendClient(options: BackendClientOptions): BackendClien
         );
       }
       return ecore;
+    },
+    async saveMetaModelEcore(projectId, metaModelId, ecore) {
+      const path = `${projectPath(projectId)}/meta-models/${encodeURIComponent(metaModelId)}/ecore`;
+      await send('PUT', path, { ecore });
     },
   };
 }

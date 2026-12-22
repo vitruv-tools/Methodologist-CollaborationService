@@ -109,6 +109,10 @@ export class FakeProjects implements BackendClient {
   readonly ecoreLoads: string[] = [];
   /** Interruptions of the next loads of an ecore, in order. */
   readonly nextEcoreLoads: Interruption[] = [];
+  /** The ecores saved, in order, also those that failed. */
+  readonly ecoreSaves: { projectId: string; metaModelId: string; ecore: string }[] = [];
+  /** Interruptions of the next saves of an ecore, in order. */
+  readonly nextEcoreSaves: Interruption[] = [];
   private nextId = 1000;
   /**
    * Reaction files generated for low-code mappings, by relation pair, elements and template: the
@@ -217,6 +221,19 @@ export class FakeProjects implements BackendClient {
       throw new BackendError(404, 'The backend answered GET with status 404');
     }
     return ecore;
+  }
+
+  /** Saves the ecore of a metamodel the project has and hasn't removed, like the real backend. */
+  async saveMetaModelEcore(projectId: string, metaModelId: string, ecore: string): Promise<void> {
+    this.ecoreSaves.push({ projectId, metaModelId, ecore });
+    await this.interrupt(this.nextEcoreSaves);
+    const model = this.missing.has(projectId)
+      ? undefined
+      : this.projects.get(projectId)?.metaModels.find((candidate) => String(candidate.sourceId) === metaModelId);
+    if (model === undefined) {
+      throw new BackendError(404, 'The backend answered PUT with status 404');
+    }
+    model.ecore = ecore;
   }
 
   async syncChanges(projectId: string, changes: SyncChanges): Promise<void> {
