@@ -1766,3 +1766,216 @@ describe('the rule sets', () => {
     expect(revisionOf(second.doc)).toBe(2);
   });
 });
+
+describe('metamodel contents', () => {
+  const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+  /** An ecore file whose package has a class of each of these names. */
+  const ecoreWith = (...classes: string[]) =>
+    '<ecore:EPackage xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" ' +
+    'xmlns:ecore="http://www.eclipse.org/emf/2002/Ecore" name="cars" nsURI="urn:cars" nsPrefix="cars">' +
+    classes.map((name) => `<eClassifiers xsi:type="ecore:EClass" name="${name}"/>`).join('') +
+    '</ecore:EPackage>';
+  const classNames = (doc: Doc, key = '1') => {
+    const classifiers = doc.getMap('classifiers').get(key) as YMap<YMap<unknown>> | undefined;
+    return classifiers && [...classifiers.values()].map((classifier) => classifier.get('name'));
+  };
+  const classId = (doc: Doc, name: string, key = '1') => {
+    const classifiers = doc.getMap('classifiers').get(key) as YMap<YMap<unknown>>;
+    return [...classifiers.entries()].find(([, classifier]) => classifier.get('name') === name)?.[0] as string;
+  };
+  const umlLayout = (doc: Doc, key = '1') => (doc.getMap('umlLayout').get(key) as YMap<unknown>).toJSON();
+  const model = (doc: Doc, key: string) => doc.getMap('models').get(key) as YMap<unknown>;
+  const stored = () => backend.projects.get('1')!;
+  const setStoredEcore = (sourceId: number, ecore: string) => {
+    stored().metaModels.find((candidate) => candidate.sourceId === sourceId)!.ecore = ecore;
+  };
+  const unavailable = () => new BackendError(503, 'The backend answered GET with status 503');
+  /** Lets an ecore load through, to interrupt only the ones after it. */
+  const pass = { gate: Promise.resolve() };
+
+  beforeEach(() => {
+    backend.add('1', {
+      metaModels: [
+        { id: 101, sourceId: 1, name: 'Car', ecore: ecoreWith('Car', 'Wheel') },
+        { id: 102, sourceId: 2, name: 'Brake' },
+      ],
+      removedMetaModels: [{ id: 103, sourceId: 3, name: 'Seat' }],
+      layout: { metaModels: {}, reactions: {}, umlLayout: { '1': { Wheel: { x: 5, y: 6 } } } },
+    });
+  });
+
+  it('loads the contents of the metamodels with the project, with the stored class positions', async () => {
+    const { doc } = await rooms.join('vsum:1', '1');
+
+    expect(classNames(doc)).toEqual(['Car', 'Wheel']);
+    expect((doc.getMap('package').get('2') as YMap<unknown>).get('name')).toBe('Brake');
+    expect(umlLayout(doc)).toEqual({ [classId(doc, 'Wheel')]: { x: 5, y: 6 } });
+    // Not of a removed metamodel: its ecore is loaded when it is restored.
+    expect(doc.getMap('package').has('3')).toBe(false);
+    expect(backend.ecoreLoads).toEqual(['1/1', '1/2']);
+    await sleep(100);
+    expect(backend.requests).toEqual([]); // the server's own change
+  });
+
+  it('opens the room without the contents the backend failed to give, and loads them later', async () => {
+    // Fails when the room opens, and when it is asked again right afterwards.
+    backend.nextEcoreLoads.push(unavailable(), pass, unavailable());
+
+    const { doc } = await rooms.join('vsum:1', '1');
+
+    expect(doc.getMap('package').has('1')).toBe(false);
+    expect(classNames(doc, '2')).toEqual([]);
+    await vi.waitFor(() => expect(classNames(doc)).toEqual(['Car', 'Wheel']));
+    expect(logged).toHaveBeenCalledWith(expect.stringContaining('Loading the ecore of metamodel 1 of vsum:1 failed, trying again later'));
+  });
+
+  it('does not ask again for an ecore the backend refused, until the project is reloaded', async () => {
+    backend.nextEcoreLoads.push(new BackendError(404, 'The backend answered GET with status 404'));
+    const { doc } = await rooms.join('vsum:1', '1');
+    rename(doc, 'Vehicle'); // a writeback looks for missing contents too
+    await vi.waitFor(() => expect(storedName()).toBe('Vehicle'));
+    await sleep(100);
+
+    expect(doc.getMap('package').has('1')).toBe(false);
+    expect(backend.ecoreLoads).toEqual(['1/1', '1/2']);
+
+    await rooms.reload('vsum:1');
+
+    expect(classNames(doc)).toEqual(['Car', 'Wheel']);
+  });
+
+  it('replaces the contents of a metamodel whose ecore the backend changed, on reload, keeping positions by class name', async () => {
+    const { doc } = await rooms.join('vsum:1', '1');
+    edit(doc, () => (doc.getMap('umlLayout').get('1') as YMap<unknown>).set(classId(doc, 'Car'), { x: 1, y: 2 }));
+    const wheel = classId(doc, 'Wheel');
+    setStoredEcore(1, ecoreWith('Car', 'Wheel', 'Seat'));
+
+    await rooms.reload('vsum:1');
+
+    expect(classNames(doc)).toEqual(['Car', 'Wheel', 'Seat']);
+    expect(classId(doc, 'Wheel')).not.toBe(wheel); // every read gives new IDs
+    expect(umlLayout(doc)).toEqual({
+      [classId(doc, 'Car')]: { x: 1, y: 2 },
+      [classId(doc, 'Wheel')]: { x: 5, y: 6 },
+    });
+  });
+
+  it('keeps the contents, and what clients changed in them, of a metamodel whose ecore did not change', async () => {
+    const { doc } = await rooms.join('vsum:1', '1');
+    const car = (doc.getMap('classifiers').get('1') as YMap<YMap<unknown>>).get(classId(doc, 'Car'))!;
+    edit(doc, () => car.set('name', 'Auto'));
+    stored().metaModels[1].name = 'Brakes';
+
+    await rooms.reload('vsum:1');
+
+    expect(model(doc, '2').get('name')).toBe('Brakes');
+    expect(classNames(doc)).toEqual(['Auto', 'Wheel']);
+  });
+
+  it('removes the contents of a metamodel the backend no longer has, on reload', async () => {
+    const { doc } = await rooms.join('vsum:1', '1');
+    stored().metaModels.splice(1, 1);
+
+    await rooms.reload('vsum:1');
+
+    expect(doc.getMap('models').has('2')).toBe(false);
+    expect(doc.getMap('package').has('2')).toBe(false);
+    expect(doc.getMap('classifiers').has('2')).toBe(false);
+    expect(doc.getMap('umlLayout').has('2')).toBe(false);
+  });
+
+  it('loads the contents of a metamodel a client added, once the backend made its copy', async () => {
+    const { doc } = await rooms.join('vsum:1', '1');
+
+    edit(doc, () =>
+      doc.getMap('models').set('4', new Y.Map<unknown>(Object.entries({ name: 'Mirror', softDeleted: false, softDeletedVia: null }))),
+    );
+
+    await vi.waitFor(() => expect((doc.getMap('package').get('4') as YMap<unknown> | undefined)?.get('name')).toBe('Mirror'));
+  });
+
+  it('loads the contents of a metamodel a client restored', async () => {
+    const { doc } = await rooms.join('vsum:1', '1');
+
+    edit(doc, () => model(doc, '3').set('softDeleted', false));
+
+    await vi.waitFor(() => expect((doc.getMap('package').get('3') as YMap<unknown> | undefined)?.get('name')).toBe('Seat'));
+  });
+
+  it('keeps the contents of a soft-deleted metamodel, and removes them once it is deleted for good', async () => {
+    const { doc } = await rooms.join('vsum:1', '1');
+    edit(doc, () => model(doc, '2').set('softDeleted', true));
+    await vi.waitFor(() => expect(stored().removedMetaModels.map((removed) => removed.sourceId)).toContain(2));
+
+    expect(classNames(doc, '2')).toEqual([]);
+
+    edit(doc, () => model(doc, '2').set('permanentlyDeleted', true));
+
+    await vi.waitFor(() => expect(doc.getMap('models').has('2')).toBe(false));
+    expect(doc.getMap('package').has('2')).toBe(false);
+  });
+
+  it('replaces the contents in a kept document if the backend changed the ecore while the room was dropped', async () => {
+    const first = await rooms.join('vsum:1', '1');
+    first.release();
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+    setStoredEcore(1, ecoreWith('Truck'));
+
+    const { doc } = await rooms.join('vsum:1', '1');
+
+    expect(classNames(doc)).toEqual(['Truck']);
+  });
+
+  it('keeps the contents of a kept document if the ecore did not change while the room was dropped', async () => {
+    const first = await rooms.join('vsum:1', '1');
+    const car = classId(first.doc, 'Car');
+    first.release();
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+
+    const { doc } = await rooms.join('vsum:1', '1');
+
+    expect(classId(doc, 'Car')).toBe(car);
+  });
+
+  it('asks again for a refused ecore once the metamodel was deleted and restored', async () => {
+    backend.nextEcoreLoads.push(new BackendError(404, 'The backend answered GET with status 404'));
+    const { doc } = await rooms.join('vsum:1', '1');
+    edit(doc, () => model(doc, '1').set('softDeleted', true));
+    await vi.waitFor(() => expect(stored().removedMetaModels.map((removed) => removed.sourceId)).toContain(1));
+
+    edit(doc, () => model(doc, '1').set('softDeleted', false));
+
+    await vi.waitFor(() => expect(classNames(doc)).toEqual(['Car', 'Wheel']));
+  });
+
+  it('stops loading contents when the room is dropped meanwhile', async () => {
+    const answer = gate();
+    backend.nextEcoreLoads.push(unavailable(), pass, answer.interruption);
+    const joined = await rooms.join('vsum:1', '1');
+    await vi.waitFor(() => expect(backend.ecoreLoads).toHaveLength(3));
+    joined.release();
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+
+    answer.open();
+    await sleep(50);
+
+    expect(backend.ecoreLoads).toHaveLength(3);
+  });
+
+  it('drops contents loaded before a reload brought newer ones', async () => {
+    // The retry of the failed load is answered with the ecore it had when it was asked, but only
+    // after the reload.
+    const retry = gate();
+    backend.nextEcoreLoads.push(unavailable(), pass, retry.interruption);
+    const { doc } = await rooms.join('vsum:1', '1');
+    await vi.waitFor(() => expect(backend.ecoreLoads).toHaveLength(3));
+    setStoredEcore(1, ecoreWith('Truck'));
+    await rooms.reload('vsum:1');
+    expect(classNames(doc)).toEqual(['Truck']);
+
+    retry.open();
+    await sleep(100);
+
+    expect(classNames(doc)).toEqual(['Truck']);
+  });
+});
