@@ -15,6 +15,7 @@ import {
 import {
   applyBackendState,
   applyProject,
+  bumpRuleSetsRevision,
   DocumentError,
   fillDocument,
   onAddedMetaModel,
@@ -164,6 +165,14 @@ export interface Rooms {
    * @throws BackendError or ServiceTokenError if the status could not be loaded
    */
   refreshPublishStatus(roomName: string): Promise<void>;
+  /**
+   * Counts one more change of the project's constraint rule sets in the room's document
+   * (`status.ruleSetsRevision`), after the backend announced one, so that clients load them again.
+   * Loads nothing from the backend. Waits for a room that is still loading, as its clients may have
+   * loaded the rule sets before the change. Does nothing if the project has no room or its room
+   * could not be loaded: clients load the rule sets when they open the project. Never rejects.
+   */
+  markRuleSetsChanged(roomName: string): Promise<void>;
 }
 
 /**
@@ -918,6 +927,21 @@ export function createRooms({ backend, writeback: timings, dormantRooms }: Rooms
       }
       if (!room.dropped) {
         await loadPublishStatus(room);
+      }
+    },
+
+    async markRuleSetsChanged(roomName) {
+      const room = rooms.get(roomName);
+      if (room === undefined) {
+        return;
+      }
+      try {
+        await room.loaded;
+      } catch {
+        return; // nobody has the project open from this room
+      }
+      if (!room.dropped) {
+        bumpRuleSetsRevision(room.doc);
       }
     },
 

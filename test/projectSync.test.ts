@@ -4,6 +4,7 @@ import type { ProjectDetails } from '../src/backend.js';
 import {
   applyBackendState,
   applyProject,
+  bumpRuleSetsRevision,
   DocumentError,
   fillDocument,
   onAddedMetaModel,
@@ -1479,5 +1480,39 @@ describe('the publish status', () => {
     applyProject(doc, await backend.getProject('12'));
 
     expect(doc.getMap('status').get('publish')).toEqual(RUNNING);
+  });
+});
+
+describe('the rule sets revision', () => {
+  const revision = () => doc.getMap('status').get('ruleSetsRevision');
+
+  it('counts each change with the server origin, starting at 1', () => {
+    const origins: unknown[] = [];
+    doc.on('update', (_update: Uint8Array, origin: unknown) => origins.push(origin));
+
+    bumpRuleSetsRevision(doc);
+    bumpRuleSetsRevision(doc);
+
+    expect(revision()).toBe(2);
+    expect(origins).toEqual([SERVER_ORIGIN, SERVER_ORIGIN]);
+  });
+
+  it.each([['a string', '7'], ['zero', 0], ['a fraction', 1.5], ['a negative number', -3]])(
+    'starts again at 1 after %s',
+    (_case, value) => {
+      doc.getMap('status').set('ruleSetsRevision', value);
+
+      bumpRuleSetsRevision(doc);
+
+      expect(revision()).toBe(1);
+    },
+  );
+
+  it('is never written back, and kept when the project is reloaded', async () => {
+    bumpRuleSetsRevision(doc);
+
+    expect(JSON.stringify(toSyncChanges(doc, project).changes)).not.toContain('ruleSetsRevision');
+    applyProject(doc, await backend.getProject('12'));
+    expect(revision()).toBe(1);
   });
 });

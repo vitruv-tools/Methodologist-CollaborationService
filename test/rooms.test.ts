@@ -1701,6 +1701,72 @@ describe('the publish status', () => {
   });
 });
 
+describe('the rule sets', () => {
+  const revisionOf = (doc: Doc) => doc.getMap('status').get('ruleSetsRevision');
+
+  it('are marked as changed in an open room, once per change, without loading or writing back', async () => {
+    const { doc } = await rooms.join('vsum:1', '1');
+    const loads = backend.loads.length;
+
+    await rooms.markRuleSetsChanged('vsum:1');
+    await rooms.markRuleSetsChanged('vsum:1');
+
+    expect(revisionOf(doc)).toBe(2);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(backend.loads).toHaveLength(loads);
+    expect(backend.requests).toEqual([]);
+  });
+
+  it("aren't marked for a project nobody has open", async () => {
+    await rooms.markRuleSetsChanged('vsum:9');
+
+    expect(docs.has('vsum:9')).toBe(false);
+    expect(backend.loads).toEqual([]);
+  });
+
+  it('are marked after the room, if the change is announced while it is still loading', async () => {
+    const loading = gate();
+    backend.nextLoads.push(loading.interruption);
+    const join = rooms.join('vsum:1', '1');
+    let marked = false;
+    const mark = rooms.markRuleSetsChanged('vsum:1').then(() => (marked = true));
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(marked).toBe(false);
+
+    loading.open();
+    const { doc } = await join;
+    await mark;
+
+    expect(revisionOf(doc)).toBe(1);
+  });
+
+  it("aren't marked for a room whose project could not be loaded", async () => {
+    const loading = gate();
+    backend.nextLoads.push(loading.interruption);
+    const join = rooms.join('vsum:1', '1');
+    const mark = rooms.markRuleSetsChanged('vsum:1');
+    backend.missing.add('1');
+
+    loading.open();
+
+    await expect(join).rejects.toBeInstanceOf(BackendError);
+    await expect(mark).resolves.toBeUndefined();
+  });
+
+  it('keep counting in a room opened again from a kept document', async () => {
+    const first = await rooms.join('vsum:1', '1');
+    await rooms.markRuleSetsChanged('vsum:1');
+    first.release();
+    await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+
+    const second = await rooms.join('vsum:1', '1');
+    expect(revisionOf(second.doc)).toBe(1);
+    await rooms.markRuleSetsChanged('vsum:1');
+
+    expect(revisionOf(second.doc)).toBe(2);
+  });
+});
+
 describe('metamodel contents', () => {
   const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
   /** An ecore file whose package has a class of each of these names. */
