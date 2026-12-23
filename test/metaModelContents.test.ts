@@ -13,6 +13,7 @@ import {
   removeContents,
   setContents,
   storedPositions,
+  umlLayoutToStore,
 } from '../src/metaModelContents.js';
 import { Y } from '../src/yjs.js';
 
@@ -205,6 +206,45 @@ describe('positionsByName', () => {
     (doc.getMap('umlLayout').get('1') as YMap<unknown>).set('gone', { x: 3, y: 4 });
 
     expect(positionsByName(doc, '1')).toEqual(new Map([['Book', { x: 1, y: 2 }]]));
+  });
+
+  it('skips deleted classes, so they do not hide a live class of the same name', () => {
+    const doc = new Y.Doc();
+    setContents(doc, '1', LIBRARY, new Map([['Book', { x: 1, y: 2 }]]));
+    const [, book] = classifierNamed(doc, 'Book');
+    book.set('softDeleted', true);
+    classifiersOf(doc).set('new-book', new Y.Map<unknown>([['name', 'Book']]));
+    (doc.getMap('umlLayout').get('1') as YMap<unknown>).set('new-book', { x: 7, y: 8 });
+
+    expect(positionsByName(doc, '1')).toEqual(new Map([['Book', { x: 7, y: 8 }]]));
+  });
+});
+
+describe('umlLayoutToStore', () => {
+  it('stores the class positions by name, keeping those of metamodels without contents', () => {
+    const doc = new Y.Doc();
+    doc.getMap('models').set('1', model({}));
+    doc.getMap('models').set('2', model({ softDeleted: true }));
+    setContents(doc, '1', LIBRARY, new Map([['Book', { x: 1, y: 2 }]]));
+    const stored = { '1': { Old: { x: 0, y: 0 } }, '2': { Seat: { x: 3, y: 4 } }, '9': { Gone: { x: 5, y: 6 } } };
+
+    expect(umlLayoutToStore(doc, stored)).toEqual({ '1': { Book: { x: 1, y: 2 } }, '2': { Seat: { x: 3, y: 4 } } });
+  });
+
+  it('leaves out metamodels without positions', () => {
+    const doc = new Y.Doc();
+    doc.getMap('models').set('1', model({}));
+    setContents(doc, '1', LIBRARY, NO_POSITIONS);
+
+    expect(umlLayoutToStore(doc, { '1': { Book: { x: 1, y: 2 } } })).toEqual({});
+  });
+
+  it('ignores stored entries that are not objects', () => {
+    const doc = new Y.Doc();
+    doc.getMap('models').set('1', model({}));
+
+    expect(umlLayoutToStore(doc, { '1': 5 })).toEqual({});
+    expect(umlLayoutToStore(doc, undefined)).toEqual({});
   });
 });
 

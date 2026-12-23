@@ -1978,4 +1978,209 @@ describe('metamodel contents', () => {
 
     expect(classNames(doc)).toEqual(['Truck']);
   });
+
+  describe('saving them', () => {
+    const packageOf = (doc: Doc, key: string) => doc.getMap('package').get(key) as YMap<unknown>;
+    const renamePackage = (doc: Doc, key: string, name: string) => packageOf(doc, key).set('name', name);
+    const savedKeys = () => backend.ecoreSaves.map((save) => save.metaModelId);
+
+    it('saves nothing for metamodels nobody changed', async () => {
+      const { doc } = await rooms.join('vsum:1', '1');
+      rename(doc, 'Vehicle');
+      await vi.waitFor(() => expect(storedName()).toBe('Vehicle'));
+      await sleep(100);
+
+      expect(backend.ecoreSaves).toEqual([]);
+    });
+
+    it('saves an edited metamodel after the sync request, once', async () => {
+      const calls: string[] = [];
+      const sync = backend.syncChanges.bind(backend);
+      backend.syncChanges = async (projectId, changes) => {
+        calls.push('sync');
+        await sync(projectId, changes);
+      };
+      const save = backend.saveMetaModelEcore.bind(backend);
+      backend.saveMetaModelEcore = async (projectId, metaModelId, ecore) => {
+        calls.push(`save ${metaModelId}`);
+        await save(projectId, metaModelId, ecore);
+      };
+      const { doc } = await rooms.join('vsum:1', '1');
+
+      edit(doc, () => renamePackage(doc, '1', 'vehicles'));
+      await vi.waitFor(() => expect(stored().metaModels[0]?.ecore).toContain('name="vehicles"'));
+      rename(doc, 'Vehicle');
+      await vi.waitFor(() => expect(storedName()).toBe('Vehicle'));
+      await sleep(100);
+
+      expect(calls).toEqual(['sync', 'save 1', 'sync']);
+      expect(stored().metaModels[0]?.ecore).toContain('name="Wheel"');
+    });
+
+    it('keeps the class IDs when the project is reloaded after its own save', async () => {
+      const { doc } = await rooms.join('vsum:1', '1');
+      const car = classId(doc, 'Car');
+      edit(doc, () => renamePackage(doc, '1', 'vehicles'));
+      await vi.waitFor(() => expect(savedKeys()).toEqual(['1']));
+
+      await rooms.reload('vsum:1');
+
+      expect(classId(doc, 'Car')).toBe(car);
+    });
+
+    it('does not save a deleted metamodel', async () => {
+      const { doc } = await rooms.join('vsum:1', '1');
+      edit(doc, () => {
+        model(doc, '1').set('softDeleted', true);
+        renamePackage(doc, '1', 'vehicles');
+      });
+      await vi.waitFor(() => expect(stored().removedMetaModels.map((removed) => removed.sourceId)).toContain(1));
+      await sleep(100);
+
+      expect(backend.ecoreSaves).toEqual([]);
+    });
+
+    it('does not save a metamodel that is read-only', async () => {
+      const { doc } = await rooms.join('vsum:1', '1');
+      doc.transact(() => packageOf(doc, '2').set('editable', false), SERVER_ORIGIN);
+      edit(doc, () => renamePackage(doc, '2', 'brakes'));
+      rename(doc, 'Vehicle');
+      await vi.waitFor(() => expect(storedName()).toBe('Vehicle'));
+      await sleep(100);
+
+      expect(backend.ecoreSaves).toEqual([]);
+    });
+
+    it('saves the other metamodels when one fails, and tries the failed one again', async () => {
+      backend.nextEcoreSaves.push(unavailable());
+      const { doc } = await rooms.join('vsum:1', '1');
+
+      edit(doc, () => {
+        renamePackage(doc, '1', 'vehicles');
+        renamePackage(doc, '2', 'brakes');
+      });
+      await vi.waitFor(() => expect(savedKeys()).toEqual(['1', '2', '1']));
+      await vi.waitFor(() => expect(writebackError(doc)).toBeNull());
+
+      expect(logged).toHaveBeenCalledWith(expect.stringContaining('Writing back vsum:1 failed, trying again'));
+      expect(stored().metaModels.map((stored) => stored.ecore)).toEqual([
+        expect.stringContaining('name="vehicles"'),
+        expect.stringContaining('name="brakes"'),
+      ]);
+    });
+
+    it('does not send a rejected ecore again before the next change', async () => {
+      backend.nextEcoreSaves.push(new BackendError(400, 'The backend answered PUT with status 400'));
+      const { doc } = await rooms.join('vsum:1', '1');
+
+      edit(doc, () => renamePackage(doc, '1', 'vehicles'));
+      await vi.waitFor(() => expect(writebackError(doc)).toEqual(expect.stringContaining('could not be saved')));
+      await sleep(100);
+      expect(savedKeys()).toEqual(['1']);
+
+      edit(doc, () => renamePackage(doc, '1', 'cars'));
+      await vi.waitFor(() => expect(writebackError(doc)).toBeNull());
+      expect(stored().metaModels[0]?.ecore).toContain('name="cars"');
+    });
+
+    it('stores the class positions by name', async () => {
+      const { doc } = await rooms.join('vsum:1', '1');
+
+      edit(doc, () => (doc.getMap('umlLayout').get('1') as YMap<unknown>).set(classId(doc, 'Car'), { x: 1, y: 2 }));
+
+      await vi.waitFor(() =>
+        expect(stored().layout).toMatchObject({ umlLayout: { '1': { Car: { x: 1, y: 2 }, Wheel: { x: 5, y: 6 } } } }),
+      );
+      expect(backend.ecoreSaves).toEqual([]);
+    });
+
+    it('saves contents edited right before a reload whose ecore did not change', async () => {
+      const { doc } = await rooms.join('vsum:1', '1');
+
+      edit(doc, () => {
+        renamePackage(doc, '1', 'vehicles');
+        (doc.getMap('umlLayout').get('1') as YMap<unknown>).set(classId(doc, 'Car'), { x: 1, y: 2 });
+      });
+      await rooms.reload('vsum:1');
+
+      await vi.waitFor(() => expect(stored().metaModels[0]?.ecore).toContain('name="vehicles"'));
+      await vi.waitFor(() => expect(stored().layout).toMatchObject({ umlLayout: { '1': { Car: { x: 1, y: 2 } } } }));
+    });
+
+    it('stores class positions moved right before a reload', async () => {
+      const { doc } = await rooms.join('vsum:1', '1');
+
+      edit(doc, () => (doc.getMap('umlLayout').get('1') as YMap<unknown>).set(classId(doc, 'Car'), { x: 1, y: 2 }));
+      await rooms.reload('vsum:1');
+
+      await vi.waitFor(() => expect(stored().layout).toMatchObject({ umlLayout: { '1': { Car: { x: 1, y: 2 } } } }));
+    });
+
+    it('does not overwrite an ecore the backend changed while a reload is pending', async () => {
+      const { doc } = await rooms.join('vsum:1', '1');
+      const sync = gate();
+      backend.nextSyncs.push(sync.interruption);
+      edit(doc, () => renamePackage(doc, '1', 'vehicles'));
+      await vi.waitFor(() => expect(backend.requests).toHaveLength(1));
+
+      setStoredEcore(1, ecoreWith('Car', 'Wheel', 'Seat'));
+      const reload = rooms.reload('vsum:1');
+      sync.open();
+      await reload;
+      await sleep(100);
+
+      expect(backend.ecoreSaves).toEqual([]);
+      expect(classNames(doc)).toEqual(['Car', 'Wheel', 'Seat']);
+    });
+
+    it('does not save a metamodel whose contents are still to be checked, and saves it after the check', async () => {
+      const { doc } = await rooms.join('vsum:1', '1');
+      const check = gate();
+      // The reload fails to load metamodel 1; the check afterwards waits.
+      backend.nextEcoreLoads.push(unavailable(), pass, check.interruption);
+      await rooms.reload('vsum:1');
+      await vi.waitFor(() => expect(backend.ecoreLoads).toHaveLength(5));
+
+      edit(doc, () => renamePackage(doc, '1', 'vehicles'));
+      await vi.waitFor(() => expect(backend.requests).toHaveLength(1));
+      await sleep(50);
+      expect(backend.ecoreSaves).toEqual([]);
+
+      check.open();
+      await vi.waitFor(() => expect(stored().metaModels[0]?.ecore).toContain('name="vehicles"'));
+    });
+
+    it('does not overwrite the ecore of a metamodel whose check finds that the backend changed it', async () => {
+      const { doc } = await rooms.join('vsum:1', '1');
+      const check = gate();
+      setStoredEcore(1, ecoreWith('Car', 'Wheel', 'Seat'));
+      backend.nextEcoreLoads.push(unavailable(), pass, check.interruption);
+      await rooms.reload('vsum:1');
+      await vi.waitFor(() => expect(backend.ecoreLoads).toHaveLength(5));
+
+      edit(doc, () => renamePackage(doc, '1', 'vehicles'));
+      await vi.waitFor(() => expect(backend.requests).toHaveLength(1));
+      check.open();
+      await vi.waitFor(() => expect(classNames(doc)).toEqual(['Car', 'Wheel', 'Seat']));
+      await sleep(100);
+
+      expect(backend.ecoreSaves).toEqual([]);
+      expect(stored().metaModels[0]?.ecore).toContain('name="Seat"');
+    });
+
+    it('does not save again what it saved before the room was dropped', async () => {
+      const alice = await rooms.join('vsum:1', '1');
+      edit(alice.doc, () => renamePackage(alice.doc, '1', 'vehicles'));
+      await vi.waitFor(() => expect(savedKeys()).toEqual(['1']));
+      alice.release();
+      await vi.waitFor(() => expect(docs.has('vsum:1')).toBe(false));
+
+      const bob = await rooms.join('vsum:1', '1');
+      rename(bob.doc, 'Vehicle');
+      await vi.waitFor(() => expect(storedName()).toBe('Vehicle'));
+      await sleep(100);
+
+      expect(savedKeys()).toEqual(['1']);
+    });
+  });
 });

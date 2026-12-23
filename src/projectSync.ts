@@ -18,6 +18,7 @@ import {
   RELATIONS,
   RULE_SETS_REVISION,
   STATUS,
+  STORED_UML_LAYOUT,
   VIEWS,
   WRITEBACK_ERROR,
   type CopyFields,
@@ -27,6 +28,7 @@ import {
   type SoftDeletable,
   type ViewFields,
 } from './document.js';
+import { umlLayoutToStore } from './metaModelContents.js';
 import { Y } from './yjs.js';
 
 /**
@@ -274,6 +276,11 @@ export function toSyncChanges(doc: Doc, known: ProjectDetails): SyncRequest {
     changes.permanentlyDeletedMetaModelIds = permanentlyDeleted;
   }
   const layout = doc.getMap(LAYOUT).toJSON();
+  const umlLayout = umlLayoutToStore(doc, layout[STORED_UML_LAYOUT]);
+  // Also when it became empty, so that the stored positions go too.
+  if (Object.keys(umlLayout).length > 0 || STORED_UML_LAYOUT in layout) {
+    layout[STORED_UML_LAYOUT] = umlLayout;
+  }
   if (!Object.values(layout).every(isEmpty)) {
     const json = asJson(layout);
     if (json === undefined) {

@@ -13,6 +13,7 @@ import {
   setWritebackError,
   toSyncChanges,
 } from '../src/projectSync.js';
+import { setContents } from '../src/metaModelContents.js';
 import { Y } from '../src/yjs.js';
 import { FakeProjects, type StoredProject } from './fakeProjects.js';
 
@@ -448,6 +449,21 @@ describe('writing back changes', () => {
       metaModels: { '1': { x: 10, y: 20 }, '2': { x: 1, y: 2 } },
       reactions: { '1': { bbox: { x: 0, y: 0 } } },
       zoom: 1.5,
+    });
+  });
+
+  it('sends the class positions of the metamodels by class name', () => {
+    const ecore =
+      '<ecore:EPackage xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" ' +
+      'xmlns:ecore="http://www.eclipse.org/emf/2002/Ecore" name="car" nsURI="urn:car" nsPrefix="car">' +
+      '<eClassifiers xsi:type="ecore:EClass" name="Car"/></ecore:EPackage>';
+    setContents(doc, '1', ecore, new Map([['Car', { x: 3, y: 4 }]]));
+
+    expect(toSyncChanges(doc, project).changes.layout).toEqual({
+      metaModels: { '1': { x: 10, y: 20 } },
+      reactions: { '1': { bbox: { x: 0, y: 0 } } },
+      zoom: 1.5,
+      umlLayout: { '1': { Car: { x: 3, y: 4 } } },
     });
   });
 
